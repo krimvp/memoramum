@@ -117,7 +117,10 @@ def _person_principal(value: str) -> str:
 
 def _token(cur, scope_id: str, kind: str, value: str) -> str:
     """The stable per-scope pseudonym (doc 06 §4); reversible by reading
-    pii_tokens under privilege."""
+    pii_tokens under privilege. Rows are never deleted (`forget_person`
+    retires them in place), so the count only grows and no number is
+    issued twice; the lock keeps two concurrent writes from both taking it."""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"pii_tokens/{scope_id}/{kind}",))
     row = cur.execute(
         "SELECT token FROM pii_tokens WHERE scope_id=%s AND entity_kind=%s AND value=%s",
         (scope_id, kind, value),
@@ -134,6 +137,18 @@ def _token(cur, scope_id: str, kind: str, value: str) -> str:
         (scope_id, kind, value, token),
     )
     return token
+
+
+def forget_person(cur, subject: str) -> int:
+    """Erasure's step on the token map (doc 06 §2.2): the subject's surface
+    form leaves every scope, so detokenization dies, while each row stays
+    behind holding its own token so that pseudonym is never issued to
+    anyone else. Returns the number of tokens retired."""
+    return len(cur.execute(
+        "UPDATE pii_tokens SET value=token WHERE entity_kind='person' AND value=%s"
+        " RETURNING token",
+        (subject.partition(":")[2],),
+    ).fetchall())
 
 
 def run(

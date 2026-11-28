@@ -5,6 +5,7 @@ scope promotion re-runs the pipeline against the destination."""
 from conftest import ADMIN, DANA, DEPLOYS_FLOW, SAGE_FOR_DANA, SYSTEM
 
 from memoramum import pii
+from memoramum.principals import Flow
 
 
 def test_analyzer_finds_the_entity_kinds():
@@ -94,3 +95,39 @@ def test_promotion_reruns_the_pipeline_against_the_destination(svc):
     assert svc.get_memory(SAGE_FOR_DANA, original)["scope_id"] == "channel/C0DEP"
     status = svc.status(ADMIN, memory_id=confirmed["memory_id"])
     assert {"source_type": "memory", "source_id": original} in status["sources"]
+
+
+def test_a_token_is_never_reissued_after_an_erasure(svc):
+    """Erasure drops a person's detokenization (doc 06 §2.2). Surviving
+    memories still carry that person's pseudonym, so a later person in the
+    scope must get a new one: reusing it would name the wrong person, and
+    reissuing a live one would collide."""
+    channel = "channel/C0TOK"
+    svc.create_scope(SYSTEM, scope_id=channel, family="container",
+                     parent_scope_id="workspace/T024B", surface="slack")
+    svc.set_relation(SYSTEM, channel, "member", "user:dana")
+    svc.set_relation(SYSTEM, channel, "writer_agent", "agent:sage")
+    svc.set_relation(SYSTEM, channel, "reader_agent", "agent:sage")
+    flow = Flow(surface="slack", container=channel,
+                participants=("user:dana",), session_id="s-tok")
+
+    def token_for(person: str) -> str:
+        out = svc.remember(
+            SAGE_FOR_DANA, flow,
+            content=f"@{person} reviews the canary dashboards",
+            kind="semantic", origin_kind="explicit_user_ask", categories=["process"],
+        )
+        return svc.get_memory(SAGE_FOR_DANA, out["memory_id"])["content"].split()[0]
+
+    issued = {token_for("tok-alpha"), token_for("tok-bravo")}
+    assert len(issued) == 2
+
+    svc.request_erasure(ADMIN, subject="user:tok-bravo")
+    after_last = token_for("tok-charlie")
+    assert after_last not in issued
+    issued.add(after_last)
+
+    svc.request_erasure(ADMIN, subject="user:tok-alpha")
+    after_first = token_for("tok-delta")
+    assert after_first not in issued
+    assert token_for("tok-charlie") == after_last

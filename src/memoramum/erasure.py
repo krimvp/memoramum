@@ -17,7 +17,8 @@ Steps, mapped to doc 06 §2.2:
    than deleted wholesale.
 3. **Hard-delete content** — `memories.content`, `content_embedding`
    (the generated tsv follows), episode verbatim copies, and the
-   subject's `pii_tokens` rows (detokenization dies with them).
+   subject's surface form in `pii_tokens` (`pii.forget_person`:
+   detokenization dies, the retired pseudonym is never reissued).
 4. **Tombstone** — `status='tombstoned'` plus a content-free TOMBSTONE
    event carrying the legal basis and request id.
 5. **Verify & attest** — id-based post-erasure scan and an HMAC-signed
@@ -34,6 +35,8 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
+
+from . import pii
 
 
 def derived_closure(cur, seed_memory_ids: set[str]) -> set[str]:
@@ -122,11 +125,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         " RETURNING id",
         (subject,),
     ).fetchall()
-    bare = subject.partition(":")[2]
-    tokens_dropped = cur.execute(
-        "DELETE FROM pii_tokens WHERE entity_kind='person' AND value=%s RETURNING token",
-        (bare,),
-    ).fetchall()
+    tokens_dropped = pii.forget_person(cur, subject)
 
     # 5. Verify & attest.
     checks = {
@@ -152,7 +151,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         "legal_basis": legal_basis,
         "memories_tombstoned": sorted(closure),
         "episodes_scrubbed": len(episodes_scrubbed),
-        "pii_tokens_dropped": len(tokens_dropped),
+        "pii_tokens_dropped": tokens_dropped,
         "regenerated": regenerated,
         "checks": checks,
         "verified": all(v == 0 for v in checks.values()),
