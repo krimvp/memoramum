@@ -13,7 +13,7 @@ Steps, mapped to doc 06 §2.2:
    `consolidated` memories that mixed this subject in).
 2. **Split consolidated derivatives** — a consolidated memory with
    surviving inputs is re-generated from them (the same deterministic
-   consolidation rule that produced it: `_consolidated_insert`) rather
+   consolidation rule that produced it: `consolidated_insert`) rather
    than deleted wholesale.
 3. **Hard-delete content** — `memories.content`, `content_embedding`
    (the generated tsv follows), episode verbatim copies, and the
@@ -99,7 +99,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         if not survivors or row["status"] not in ("staged", "active", "invariant"):
             continue
         winner = max(survivors, key=lambda m: (m["strength"], m["recorded_at"], str(m["id"])))
-        successor_id = svc._consolidated_insert(
+        successor_id = svc.consolidated_insert(
             cur, principal, survivors, scope_id=row["scope_id"],
             content=winner["content"], kind=row["kind"], job="erasure-regenerate",
             justification=f"re-generated from remaining sources after erasure of {subject}"

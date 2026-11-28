@@ -47,6 +47,26 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
+# ---------- birth (doc 03 §2) ----------
+
+ENTRY_STATUS = {
+    "explicit_user_ask": "active",
+    "llm_inferred": "staged",
+    "agent_observed": "staged",
+    "consolidated": "active",
+    "imported": "staged",
+}
+
+
+def entry_status(origin_kind: str, decision: str, input_statuses=()) -> str:
+    """The tier a new memory enters at: its origin's, when policy allows;
+    staged otherwise. Consolidated output also inherits the weakest input
+    tier, so one staged input makes it staged."""
+    if origin_kind == "consolidated" and "staged" in input_statuses:
+        return "staged"
+    return ENTRY_STATUS[origin_kind] if decision == "allow" else "staged"
+
+
 # ---------- decay (doc 03 §5) ----------
 
 def retention(row: dict[str, Any], settings, now: datetime | None = None) -> float:
@@ -312,6 +332,34 @@ def _floor_applies(cur, mem: dict[str, Any]) -> bool:
         (mem["scope_id"], authors),
     ).fetchone()
     return member is None
+
+
+# ---------- re-observation and supersession inputs (doc 03 §3–4) ----------
+
+def find_duplicate(cur, chain: list[str], content: str) -> dict[str, Any] | None:
+    """An existing live memory in the chain with the same normalized
+    content; the narrowest scope wins. The SQL spells `normalize`."""
+    if not chain:
+        return None
+    return cur.execute(
+        "SELECT * FROM memories WHERE scope_id = ANY(%s)"
+        " AND status IN ('staged','active','invariant')"
+        " AND lower(btrim(regexp_replace(content, '\\s+', ' ', 'g'))) = %s"
+        " ORDER BY array_position(%s::text[], scope_id) LIMIT 1",
+        (chain, normalize(content), chain),
+    ).fetchone()
+
+
+def evidence_time(cur, episode_ids: list[str]) -> datetime:
+    """invalid_at default: the new evidence's occurred_at (doc 03 §3)."""
+    if episode_ids:
+        row = cur.execute(
+            "SELECT max(occurred_at) AS t FROM episodes WHERE id = ANY(%s::uuid[])",
+            (episode_ids,),
+        ).fetchone()
+        if row["t"] is not None:
+            return row["t"]
+    return datetime.now(timezone.utc)
 
 
 # ---------- re-observation independence (doc 03 §4) ----------

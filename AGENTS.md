@@ -21,12 +21,13 @@ src/memoramum/                reference implementation, P5 (ADR-0007):
                               (ADR-0005); scopes.py, events.py, policy.py, retrieval.py =
                               docs 01/02/05/04 (policy.py also owns its store: the
                               layer stack, document versions, break-glass, and the
-                              fixed write/promotion/forget/confirmer gates); lifecycle.py = the doc 03 rules (judge,
-                              reinforcement, promotion, decay) and every lifecycle
+                              fixed write/promotion/forget/confirmer gates); lifecycle.py = the doc 03 rules (entry
+                              tier, judge, reinforcement, promotion, decay) and every lifecycle
                               transition, each writing its row and its event together
                               (incl. the tombstone every hard forget shares); pii.py = the doc 06 §4 pipeline;
                               extraction.py = the doc 07 §1 workers; consolidator.py = the
-                              full doc 07 §2 job set; erasure.py = the doc 06 §2 pipeline;
+                              full doc 07 §2 job set (it reaches the write pipeline
+                              only through its `WritePipeline` port); erasure.py = the doc 06 §2 pipeline;
                               observability.py = the doc 07 §4 metrics (ADR-0008)
 tests/                        integration tests against real Postgres, incl. the P1–P5 exit
                               criteria of doc 07 §6 (test_worked_scenario.py = the full

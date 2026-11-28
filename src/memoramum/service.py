@@ -48,17 +48,6 @@ from .principals import Flow, Principal
 KINDS = ("semantic", "episodic", "procedural", "profile")
 ORIGIN_KINDS = ("explicit_user_ask", "llm_inferred", "agent_observed", "consolidated", "imported")
 
-# Entry status by origin (doc 03 §2). `consolidated` additionally
-# inherits the weakest input tier — staged if any source memory was
-# staged (_enact_write).
-ENTRY_STATUS = {
-    "explicit_user_ask": "active",
-    "llm_inferred": "staged",
-    "agent_observed": "staged",
-    "consolidated": "active",
-    "imported": "staged",
-}
-
 ORIGIN_CONFIDENCE = {"explicit_user_ask": 0.9}
 
 # Episode source kinds that count as untrusted tool output for trust
@@ -351,10 +340,8 @@ class MemoryService:
                 raise AccessDenied(f"source memory {smid} is not visible to {principal.actor}")
             source_memories.append(src)
 
-        status = ENTRY_STATUS[origin_kind] if verdict.decision == "allow" else "staged"
-        if origin_kind == "consolidated" and any(m["status"] == "staged" for m in source_memories):
-            # Consolidator output inherits the weakest input tier (doc 03 §2).
-            status = "staged"
+        status = lifecycle.entry_status(origin_kind, verdict.decision,
+                                        [m["status"] for m in source_memories])
         chain = scopes.resolve_chain(cur, principal, flow)
         if target_scope not in chain:
             # Routed writes (subject scopes) join the dedup/contradiction
@@ -363,7 +350,7 @@ class MemoryService:
 
         # Re-observation before insertion (doc 03 §4): a duplicate of an
         # existing memory reinforces it instead of piling on a copy.
-        dup = self._find_duplicate(cur, chain, content)
+        dup = lifecycle.find_duplicate(cur, chain, content)
         if dup is not None:
             return self._reobserve(
                 cur, principal, flow, dup, origin_kind=origin_kind,
@@ -487,7 +474,7 @@ class MemoryService:
         elif contradicted is not None:
             lifecycle.supersede(cur, self.settings, principal, contradicted,
                                 successor_id=memory_id,
-                                invalid_at=self._evidence_time(cur, episode_ids))
+                                invalid_at=lifecycle.evidence_time(cur, episode_ids))
             response["reason"] += f"; supersedes memory {old_id} (validity window closed)"
 
         if confirmed_by is not None:
@@ -900,7 +887,7 @@ class MemoryService:
                         " WHERE memory_id=%s AND source_type='episode'",
                         (challenger["id"],),
                     ).fetchall()]
-                    invalid_at = self._evidence_time(cur, src)
+                    invalid_at = lifecycle.evidence_time(cur, src)
                 if resolution == "supersede":
                     lifecycle.supersede(cur, self.settings, principal, old,
                                         successor_id=str(challenger["id"]),
@@ -1678,7 +1665,7 @@ class MemoryService:
             return 0.35
         return 0.6
 
-    def _consolidated_insert(
+    def consolidated_insert(
         self, cur, principal: Principal, inputs: list[dict], *, scope_id: str,
         content: str, kind: str, job: str, justification: str,
         extra_activity: dict | None = None,
@@ -1692,7 +1679,7 @@ class MemoryService:
         subjects = sorted({s for m in inputs for s in m["subject_ids"]})
         categories = sorted({c for m in inputs for c in m["categories"]})
         sensitivity = max((m["sensitivity"] for m in inputs), key=policy.sensitivity_rank)
-        status = ("staged" if any(m["status"] == "staged" for m in inputs) else "active")
+        status = lifecycle.entry_status("consolidated", "allow", [m["status"] for m in inputs])
         expires = [m["expires_at"] for m in inputs if m["expires_at"] is not None]
         valid = [m["valid_at"] for m in inputs if m["valid_at"] is not None]
         embedding = self.embedder.embed(content)
@@ -1738,19 +1725,6 @@ class MemoryService:
 
     # ---------- internals: lifecycle (doc 03) ----------
 
-    def _find_duplicate(self, cur, chain: list[str], content: str) -> dict | None:
-        """An existing live memory in the chain with the same normalized
-        content; the narrowest scope wins."""
-        if not chain:
-            return None
-        return cur.execute(
-            "SELECT * FROM memories WHERE scope_id = ANY(%s)"
-            " AND status IN ('staged','active','invariant')"
-            " AND lower(btrim(regexp_replace(content, '\\s+', ' ', 'g'))) = %s"
-            " ORDER BY array_position(%s::text[], scope_id) LIMIT 1",
-            (chain, lifecycle.normalize(content), chain),
-        ).fetchone()
-
     def _reobserve(
         self, cur, principal: Principal, flow: Flow, dup: dict, *,
         origin_kind: str, episode_ids: list[str], verdict,
@@ -1784,17 +1758,6 @@ class MemoryService:
             if self.judge.judge(content, n["content"]) == "contradiction":
                 return n
         return None
-
-    def _evidence_time(self, cur, episode_ids: list[str]) -> datetime:
-        """invalid_at default: the new evidence's occurred_at (doc 03 §3)."""
-        if episode_ids:
-            row = cur.execute(
-                "SELECT max(occurred_at) AS t FROM episodes WHERE id = ANY(%s::uuid[])",
-                (episode_ids,),
-            ).fetchone()
-            if row["t"] is not None:
-                return row["t"]
-        return datetime.now(timezone.utc)
 
     def _require_reviewer(self, cur, principal: Principal, scope_id: str) -> None:
         """Triage and confirmations are human actions: the reviewing user
