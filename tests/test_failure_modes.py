@@ -14,7 +14,9 @@ from fastapi.testclient import TestClient
 from memoramum.mcp_server import build_server
 from memoramum.principals import Flow
 from memoramum.rest import create_app
-from memoramum.service import AccessDenied, PolicyUnavailable
+from memoramum import policy
+from memoramum.policy import PolicyUnavailable
+from memoramum.service import AccessDenied
 
 DM_FLOW = Flow(surface="slack", container="dm/D888",
                participants=("user:dana",), session_id="sess-fm")
@@ -95,7 +97,7 @@ def test_policy_unreachable_fails_writes_closed(svc, monkeypatch):
     def down(*a, **kw):
         raise psycopg.OperationalError("policy tables unreachable")
 
-    monkeypatch.setattr(svc, "_layers", down)
+    monkeypatch.setattr(policy, "load_layers", down)
     with pytest.raises(PolicyUnavailable):
         svc.remember(
             SAGE_FOR_DANA, DEPLOYS_FLOW,
@@ -119,7 +121,7 @@ def test_policy_unreachable_restricts_reads_to_own_agent_scope(svc, monkeypatch)
     def down(*a, **kw):
         raise psycopg.OperationalError("policy tables unreachable")
 
-    monkeypatch.setattr(svc, "_layers", down)
+    monkeypatch.setattr(policy, "load_layers", down)
     hits = svc.recall(SAGE_FOR_DANA, DEPLOYS_FLOW, query="deploy runbook windows", limit=20)
     ids = {h["id"] for h in hits}
     assert own_mid in ids and channel_mid not in ids

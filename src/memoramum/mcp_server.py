@@ -50,7 +50,8 @@ from psycopg_pool import PoolTimeout
 from .config import Settings, resolve_bearer_actor, settings_from_env
 from .db import make_pool
 from .principals import Flow, Principal, PrincipalError
-from .service import MemoryService, PolicyUnavailable
+from .policy import PolicyUnavailable
+from .service import MemoryService
 
 PROMPT_CONTRACT = """\
 You have a memory service (Memoramum). Use it under this contract:

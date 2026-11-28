@@ -358,8 +358,9 @@ class Consolidator:
             ).fetchall()
             out["ttl"], out["ttl_tombstoned"] = [], []
             for row in expired:
-                layers = self.svc._layers(
-                    cur, agent=row["responsible_agent"] or "system:consolidator",
+                layers = policy.load_layers(
+                    cur, org_scope_id=self.settings.org_scope_id,
+                    agent=row["responsible_agent"] or "system:consolidator",
                     surface=row["surface"], subjects=row["subject_ids"],
                 )
                 override = policy.retention_override(layers, list(row["categories"]))

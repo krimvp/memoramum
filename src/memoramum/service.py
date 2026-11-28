@@ -40,8 +40,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import psycopg
-
 from . import erasure, events, lifecycle, observability, pii, policy, retrieval, scopes
 from .config import Settings
 from .embedding import make_embedder
@@ -79,11 +77,6 @@ class AccessDenied(PermissionError):
 
 class NotFound(LookupError):
     pass
-
-
-class PolicyUnavailable(Exception):
-    """Doc 07 §5: the policy engine is unreachable. Writes fail closed —
-    the caller queues and retries; nothing is stored without a verdict."""
 
 
 class MemoryService:
@@ -235,27 +228,22 @@ class MemoryService:
             if any(e.kind == "credential" for e in entities) and "credentials" not in categories:
                 categories.append("credentials")
 
-            layers = self._layers_for_write(cur, agent=principal.actor, surface=flow.surface,
-                                            subjects=subjects)
+            layers = policy.load_layers_for_write(
+                cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
+                surface=flow.surface, subjects=subjects,
+            )
             verdict = policy.evaluate(layers, policy.Candidate(
                 kind=kind, categories=tuple(categories), origin_kind=origin_kind,
                 subjects=tuple(subjects), participants=tuple(flow.participants),
                 surface=flow.surface, scope_class=source_scope["trust_class"],
             ))
 
-            # Break-glass (doc 05 §5): a frozen agent writes nothing,
-            # whatever the layers say. Reads are unaffected.
-            if verdict.decision != "deny" and self._frozen(cur, principal.actor):
-                verdict = policy.Verdict(
-                    "deny", "org/break-glass",
-                    f"{principal.actor} is write-frozen (break-glass, doc 05 §5)",
-                    verdict.layer_verdicts,
-                )
+            frozen = verdict.decision != "deny" and policy.frozen(cur, principal.actor)
 
             # Routing (doc 05 §1): policy, not the agent, decides where the
             # write lands; the requested scope is only ever narrowed.
             target_scope = flow.container
-            if verdict.decision != "deny":
+            if verdict.decision != "deny" and not frozen:
                 if verdict.route_scope == "subject":
                     target_scope = self._route_subject(cur, subjects) or target_scope
                 elif verdict.route_scope == "module":
@@ -263,24 +251,17 @@ class MemoryService:
                 elif verdict.route_scope == "agent":
                     target_scope = self._route_agent(cur, principal) or target_scope
 
-            # Enrollment gate on the routed target — an agent not enrolled
-            # as writer never gets a policy 'allow'. Denials are events.
-            if not scopes.writable(cur, principal, target_scope):
-                verdict = policy.Verdict(
-                    "deny", "access/enrollment",
-                    f"{principal.actor} is not enrolled as a writer in {target_scope}",
-                    verdict.layer_verdicts,
-                )
-
             # Per-entity PII actions against the routed target (doc 06 §4).
             pipeline = pii.run(
                 cur, entities, content=content, target_scope_id=target_scope,
                 subjects=subjects, effective_user=principal.effective_user,
                 categories=categories,
             )
-            if pipeline.blocked and verdict.decision != "deny":
-                verdict = policy.Verdict("deny", "pii/block", pipeline.block_reason,
-                                         verdict.layer_verdicts)
+            verdict = policy.gate_write(
+                verdict, actor=principal.actor, target_scope=target_scope, frozen_=frozen,
+                writable=scopes.writable(cur, principal, target_scope),
+                pii_block_reason=pipeline.block_reason if pipeline.blocked else None,
+            )
 
             decision_event = self._event(
                 cur, principal, "POLICY_DECISION", scope_id=target_scope,
@@ -594,39 +575,28 @@ class MemoryService:
             if target_scope == mem["scope_id"]:
                 raise ValueError("the memory already lives in that scope")
 
-            crossing = self._crossing(cur, source, target)
+            crossing = policy.crossing(cur, source, target)
             prov = cur.execute(
                 "SELECT origin_kind FROM memory_provenance WHERE memory_id=%s", (memory_id,)
             ).fetchone()
-            layers = self._layers_for_write(cur, agent=principal.actor,
-                                            surface=flow.surface or source["surface"],
-                                            subjects=mem["subject_ids"])
+            layers = policy.load_layers_for_write(
+                cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
+                surface=flow.surface or source["surface"], subjects=mem["subject_ids"],
+            )
             gate = policy.promotion_gate(layers, crossing=crossing,
                                          source_trust_class=source["trust_class"])
-            # …plus the write-into-destination evaluation (doc 05 §3). A
-            # 'stage' there means the content is learnable at the target;
-            # promotion never re-stages, so it maps to allow.
+            # …plus the write-into-destination evaluation (doc 05 §3).
             write_verdict = policy.evaluate(layers, policy.Candidate(
                 kind=mem["kind"], categories=tuple(mem["categories"]),
                 origin_kind=prov["origin_kind"] if prov else "llm_inferred",
                 subjects=tuple(mem["subject_ids"]), participants=tuple(flow.participants),
                 surface=target["surface"], scope_class=target["trust_class"],
             ))
-            write_decision = {"stage": "allow"}.get(write_verdict.decision,
-                                                    write_verdict.decision)
-            if policy.stricter(gate.decision, write_decision) == gate.decision:
-                decision, rule_id, reason = gate.decision, gate.rule_id, gate.reason
-            else:
-                decision, rule_id, reason = (write_decision, write_verdict.rule_id,
-                                             write_verdict.reason)
-            # The one tool where the agent names a scope: the target must be
-            # on its writable set (doc 04 §1).
-            if not scopes.writable(cur, principal, target_scope):
-                decision, rule_id = "deny", "access/enrollment"
-                reason = f"{principal.actor} is not enrolled as a writer in {target_scope}"
-            if decision != "deny" and self._frozen(cur, principal.actor):
-                decision, rule_id = "deny", "org/break-glass"
-                reason = f"{principal.actor} is write-frozen (break-glass, doc 05 §5)"
+            decision, rule_id, reason = policy.promotion_verdict(
+                gate, write_verdict, actor=principal.actor, target_scope=target_scope,
+                writable=scopes.writable(cur, principal, target_scope),
+                frozen_=policy.frozen(cur, principal.actor),
+            )
 
             decision_event = self._event(
                 cur, principal, "POLICY_DECISION", memory_id=memory_id, scope_id=target_scope,
@@ -683,7 +653,9 @@ class MemoryService:
             human = principal.effective_user
             if human is None:
                 raise AccessDenied("only humans confirm ask verdicts (doc 01 §4)")
-            self._require_confirmer(cur, human, p)
+            refusal = policy.confirmer_refusal(cur, human, p)
+            if refusal is not None:
+                raise AccessDenied(refusal)
             cur.execute(
                 "UPDATE pending_actions SET resolved_at=now(), approved=%s, resolved_by=%s,"
                 " note=%s WHERE id=%s",
@@ -720,9 +692,10 @@ class MemoryService:
                 if pipeline.blocked:
                     raise ValueError(f"the candidate no longer passes the PII pipeline:"
                                      f" {pipeline.block_reason}")
-                layers = self._layers_for_write(cur, agent=requester.actor,
-                                                surface=payload.get("surface"),
-                                                subjects=payload["subjects"])
+                layers = policy.load_layers_for_write(
+                    cur, org_scope_id=self.settings.org_scope_id, agent=requester.actor,
+                    surface=payload.get("surface"), subjects=payload["subjects"],
+                )
                 verdict = policy.Verdict(
                     "ask", payload.get("rule_id", "ask"), "confirmed by the user", {},
                     ttl_days=payload.get("ttl_days"),
@@ -1020,13 +993,9 @@ class MemoryService:
             ).fetchone()
             user = principal.effective_user
 
-            decision, rule_id, why = "ask", "forget/ask-default", (
-                "forgetting beyond the caller's own authority asks a scope member (doc 04 §1)"
-            )
-            if principal.kind == "agent" and self._frozen(cur, principal.actor):
-                decision, rule_id = "deny", "org/break-glass"
-                why = f"{principal.actor} is write-frozen (break-glass, doc 05 §5)"
-            elif user is not None:
+            agent_frozen = principal.kind == "agent" and policy.frozen(cur, principal.actor)
+            invariant_unprivileged = False
+            if not agent_frozen and user is not None:
                 subject_owner = (scope["family"] == "subject"
                                  and scopes._has_relation(cur, [mem["scope_id"]], "owner", user))
                 allowed = (subject_owner or user in mem["subject_ids"]
@@ -1038,22 +1007,16 @@ class MemoryService:
                     # doc 03 §6: subject-scope memories always tombstone on
                     # explicit user request.
                     mode = "tombstone"
-                if mem["status"] == "invariant" and not scopes.is_auditor(
-                        cur, principal, self.settings.org_scope_id):
-                    rule_id = "forget/invariant"
-                    why = "invariants change only by explicit privileged action (doc 03 §1)"
-                else:
-                    decision, rule_id = "allow", "forget/user"
-                    why = "user forget (doc 03 §6 path 1)"
-            else:  # an agent acting alone
-                own_scope = mem["scope_id"] == principal.actor
-                authored_staged = (prov is not None
-                                   and prov["responsible_agent"] == principal.actor
-                                   and mem["status"] == "staged")
-                if own_scope or authored_staged:
-                    decision, rule_id = "allow", "forget/own-authority"
-                    why = ("the agent's own notebook" if own_scope
-                           else "authored by the agent and still staged (doc 04 §1)")
+                invariant_unprivileged = mem["status"] == "invariant" and not scopes.is_auditor(
+                    cur, principal, self.settings.org_scope_id)
+            decision, rule_id, why = policy.forget_verdict(
+                actor=principal.actor, agent_frozen=agent_frozen, user=user,
+                invariant_unprivileged=invariant_unprivileged,
+                own_scope=mem["scope_id"] == principal.actor,
+                authored_staged=(prov is not None
+                                 and prov["responsible_agent"] == principal.actor
+                                 and mem["status"] == "staged"),
+            )
 
             self._event(
                 cur, principal, "POLICY_DECISION", memory_id=memory_id,
@@ -1233,17 +1196,7 @@ class MemoryService:
                 raise AccessDenied(
                     "break-glass requires the owner relation on the org scope (doc 05 §5)"
                 )
-            if frozen and not self._frozen(cur, agent):
-                cur.execute(
-                    "INSERT INTO agent_freezes (agent, frozen_by, reason) VALUES (%s,%s,%s)",
-                    (agent, principal.actor, reason),
-                )
-            elif not frozen:
-                cur.execute(
-                    "UPDATE agent_freezes SET released_at=now(), released_by=%s"
-                    " WHERE agent=%s AND released_at IS NULL",
-                    (principal.actor, agent),
-                )
+            policy.set_freeze(cur, agent, frozen_=frozen, by=principal.actor, reason=reason)
             self._event(
                 cur, principal, "POLICY_CHANGE", scope_id=self.settings.org_scope_id,
                 details={"break_glass": True, "agent": agent, "frozen": frozen,
@@ -1302,41 +1255,20 @@ class MemoryService:
                     "policy administration requires the owner relation on the org scope"
                     " (users may set their own user_pref layer)"
                 )
-            prev = cur.execute(
-                "SELECT version, document FROM policies WHERE layer=%s AND applies_to=%s"
-                " ORDER BY version DESC LIMIT 1",
-                (parsed["layer"], parsed["applies_to"]),
-            ).fetchone()
-            version = (prev["version"] + 1) if prev else 1
-            cur.execute(
-                "INSERT INTO policies (name, layer, applies_to, version, document, created_by)"
-                " VALUES (%s,%s,%s,%s,%s,%s)",
-                (parsed["policy"], parsed["layer"], parsed["applies_to"], version,
-                 json.dumps(parsed), principal.actor),
-            )
-            old_names = {s["name"] for s in
-                         (prev["document"]["learning"]["strategies"] if prev else [])}
-            new_names = {s["name"] for s in parsed["learning"]["strategies"]}
+            stored = policy.store_document(cur, parsed, created_by=principal.actor)
             self._event(
                 cur, principal, "POLICY_CHANGE", scope_id=self.settings.org_scope_id,
                 details={"policy": parsed["policy"], "layer": parsed["layer"],
-                         "applies_to": parsed["applies_to"], "version": version,
-                         "previous_version": prev["version"] if prev else None,
-                         "diff": {"strategies_added": sorted(new_names - old_names),
-                                  "strategies_removed": sorted(old_names - new_names)}},
+                         "applies_to": parsed["applies_to"], **stored},
             )
             return {"policy": parsed["policy"], "layer": parsed["layer"],
-                    "applies_to": parsed["applies_to"], "version": version}
+                    "applies_to": parsed["applies_to"], "version": stored["version"]}
 
     def policies(self, principal: Principal) -> list[dict]:
         """The active (latest-version) policy documents."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
-            rows = cur.execute(
-                "SELECT DISTINCT ON (layer, applies_to) name, layer, applies_to, version,"
-                " document, created_by, created_at FROM policies"
-                " ORDER BY layer, applies_to, version DESC",
-            ).fetchall()
+            rows = policy.active_documents(cur)
             if not (self._is_org_admin(cur, principal)
                     or scopes.is_auditor(cur, principal, self.settings.org_scope_id)):
                 user = principal.effective_user
@@ -1350,48 +1282,13 @@ class MemoryService:
         change, before activation. Write decisions only — promotion gates
         and enrollment/PII denials are replayed as-is."""
         parsed = policy.parse_document(document)
-        proposed = policy.layer_from_document(parsed, "proposed")
-        override = (parsed["layer"], parsed["applies_to"], proposed)
         with self.pool.connection() as conn:
             cur = conn.cursor()
             if not (self._is_org_admin(cur, principal)
                     or scopes.is_auditor(cur, principal, self.settings.org_scope_id)):
                 raise AccessDenied("policy simulation requires org-admin or auditor privileges")
-            rows = cur.execute(
-                "SELECT event_id, at, actor, details FROM memory_events"
-                " WHERE action='POLICY_DECISION' AND at >= now() - make_interval(days => %s)"
-                " AND details ? 'origin_kind' AND NOT (details ? 'promotion')"
-                " ORDER BY at",
-                (days,),
-            ).fetchall()
-            evaluated, changed = 0, []
-            for r in rows:
-                d = r["details"]
-                rule = d.get("rule_id", "")
-                if rule.startswith(("access/", "pii/")):
-                    continue  # not a learning-policy outcome
-                evaluated += 1
-                layers = self._layers(cur, agent=r["actor"], surface=d.get("surface"),
-                                      subjects=d.get("subjects") or [], override=override)
-                new = policy.evaluate(layers, policy.Candidate(
-                    kind=d["kind"], categories=tuple(d.get("categories") or ()),
-                    origin_kind=d["origin_kind"],
-                    subjects=tuple(d.get("subjects") or ()),
-                    participants=tuple(d.get("participants") or ()),
-                    surface=d.get("surface"),
-                ))
-                if new.decision != d.get("verdict"):
-                    changed.append({"event_id": str(r["event_id"]), "at": r["at"].isoformat(),
-                                    "actor": r["actor"], "old": d.get("verdict"),
-                                    "new": new.decision, "old_rule": rule,
-                                    "new_rule": new.rule_id})
-            summary: dict[str, int] = {}
-            for c in changed:
-                key = f"{c['old']}->{c['new']}"
-                summary[key] = summary.get(key, 0) + 1
-            return {"policy": parsed["policy"], "layer": parsed["layer"],
-                    "applies_to": parsed["applies_to"], "window_days": days,
-                    "evaluated": evaluated, "changed": changed, "summary": summary}
+            return policy.simulate(cur, parsed, org_scope_id=self.settings.org_scope_id,
+                                   days=days)
 
     # ---------- read paths ----------
 
@@ -1634,52 +1531,6 @@ class MemoryService:
 
     # ---------- internals: policy, routing & promotion (docs 05/06) ----------
 
-    def _layers(
-        self, cur, *, agent: str, surface: str | None, subjects: list[str] | tuple = (),
-        override: tuple | None = None,
-    ) -> list[policy.PolicyLayer]:
-        """The layer stack for one evaluation: org → surface → agent →
-        user-preference (one per user subject — users tighten what is
-        learned *about them*, doc 05 §2). Latest stored version wins;
-        the org layer falls back to the built-in baseline. `override`
-        swaps one (layer, applies_to) slot for simulation mode."""
-        specs = [("org", self.settings.org_scope_id)]
-        if surface:
-            specs.append(("surface", f"surface:{surface}"))
-        specs.append(("agent", agent))
-        for s in subjects or ():
-            if s.startswith("user:"):
-                specs.append(("user_pref", s))
-        layers: list[policy.PolicyLayer] = []
-        for layer_name, applies_to in specs:
-            if override and (layer_name, applies_to) == override[:2]:
-                layers.append(override[2])
-                continue
-            row = cur.execute(
-                "SELECT document, version FROM policies WHERE layer=%s AND applies_to=%s"
-                " ORDER BY version DESC LIMIT 1",
-                (layer_name, applies_to),
-            ).fetchone()
-            if row is not None:
-                layers.append(policy.layer_from_document(row["document"], row["version"]))
-            elif layer_name == "org":
-                layers.append(policy.BUILTIN_ORG_LAYER)
-            elif layer_name == "surface" and applies_to == "surface:ide":
-                # The dev-time agent surface ships a built-in default when no
-                # surface policy is stored (ADR-0012/0013), like the org layer.
-                layers.append(policy.BUILTIN_IDE_SURFACE_LAYER)
-        return layers
-
-    def _layers_for_write(self, cur, **kw) -> list[policy.PolicyLayer]:
-        """Doc 07 §5: policy engine unreachable → fail closed for writes.
-        No layer stack, no verdict, nothing stored."""
-        try:
-            return self._layers(cur, **kw)
-        except psycopg.Error as e:
-            raise PolicyUnavailable(
-                f"policy layers unreadable ({e}); write refused — queue and retry (doc 07 §5)"
-            ) from e
-
     def _degraded_read(self, cur, principal: Principal, flow: Flow,
                        chain: list[str]) -> tuple[list[str], policy.ReadPolicy, dict]:
         """The doc 07 §5 read-side degradations, applied to a resolved chain.
@@ -1695,20 +1546,14 @@ class MemoryService:
         if stale is not None and stale > self.settings.membership_staleness_bound_seconds:
             chain = [s for s in chain if s not in scopes.synced_private(cur, chain)]
             noted["membership_staleness_seconds"] = round(stale)
-        try:
-            rp = self._read_policy(cur, principal, flow)
-        except psycopg.Error:
+        rp, degraded = policy.load_read_policy(
+            cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
+            surface=flow.surface,
+        )
+        if degraded:
             chain = [s for s in chain if s == principal.actor]
-            rp = policy.read_policy([policy.BUILTIN_ORG_LAYER])
             noted["policy_degraded"] = True
         return chain, rp, noted
-
-    def _read_policy(self, cur, principal: Principal, flow: Flow) -> policy.ReadPolicy:
-        """The merged read-side attribute rules for this agent/surface
-        (doc 05 §1 `read:`, §4.2)."""
-        return policy.read_policy(
-            self._layers(cur, agent=principal.actor, surface=flow.surface)
-        )
 
     def _route_subject(self, cur, subjects: list[str]) -> str | None:
         """route: {scope: subject} (doc 05 §1) — the write lands in the
@@ -1758,20 +1603,6 @@ class MemoryService:
             scopes.create_scope(cur, scope_id=sid, family="agent",
                                 parent_scope_id=self.settings.org_scope_id)
         return sid
-
-    def _crossing(self, cur, source: dict, target: dict) -> str:
-        """Classify a promotion for the doc 05 §3 gate table."""
-        if target["family"] == "subject":
-            return "subject"
-        if target["family"] == "module":
-            return "module"  # mr / dev-session → module (ADR-0011)
-        if source["family"] == "module" and any(
-            s["id"] == target["id"] for s in scopes.ancestors(cur, source["id"])
-        ):
-            return "module_project"  # module → its ancestor project (ADR-0011)
-        if any(s["id"] == source["id"] for s in scopes.ancestors(cur, target["id"])):
-            return "narrowing"  # broader → narrower: the target sits under the source
-        return "shared"
 
     def _enact_promotion(
         self, cur, principal: Principal, mem: dict, target_scope: str, *,
@@ -1849,49 +1680,6 @@ class MemoryService:
         return {"memory_id": promoted_id, "from": mem["scope_id"], "to": target_scope,
                 "transformed": promoted_id != memory_id}
 
-    def _require_confirmer(self, cur, human: str, pending: dict) -> None:
-        """Who may answer an `ask` (doc 05 §3): the user it was relayed to
-        (writes), any member of the source scope (shared-scope
-        promotions), or the subject (subject-scope promotions)."""
-        kind = pending["confirmer"]
-        if kind == "flow_user":
-            expected = pending["on_behalf_of"]
-            if expected is None:
-                kind = "scope_member"  # agent-only flow: a scope member decides
-            elif human == expected:
-                return
-            else:
-                raise AccessDenied(
-                    f"the ask was relayed to {expected}; {human} may not answer it"
-                )
-        if kind == "scope_member":
-            scope = pending["source_scope_id"] or pending["target_scope_id"]
-            if scopes.user_can_see(cur, human, scope):
-                return
-            raise AccessDenied(
-                f"confirmers are members of {scope} (doc 05 §3); {human} is not"
-            )
-        if kind in ("module_owner", "maintainer"):
-            # mr → module asks the module_owner tuple on the module scope;
-            # module → project asks the maintainer tuple on the project scope
-            # (ADR-0011). Both are the target scope of the pending promotion —
-            # a table lookup like every other ReBAC question.
-            target = pending["target_scope_id"]
-            if scopes._has_relation(cur, [target], kind, human):
-                return
-            raise AccessDenied(
-                f"only a {kind} of {target} confirms this crossing (ADR-0011); {human} is not"
-            )
-        # subject: dana confirms what is recorded about dana in shared view.
-        target = pending["target_scope_id"]
-        owner = cur.execute(
-            "SELECT principal FROM scope_relations WHERE scope_id=%s AND relation='owner'",
-            (target,),
-        ).fetchall()
-        owners = {r["principal"] for r in owner} or {target.removeprefix("subject:").replace("/", ":", 1)}
-        if human not in owners:
-            raise AccessDenied(f"only the subject confirms crossings into {target} (doc 05 §3)")
-
     def _is_org_admin(self, cur, principal: Principal) -> bool:
         return scopes._has_relation(
             cur, [self.settings.org_scope_id], "owner", principal.actor
@@ -1914,12 +1702,6 @@ class MemoryService:
             return {"memory_id": str(mem["id"]), "status": "tombstoned"}
         cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
         return {"memory_id": str(mem["id"]), "status": "archived"}
-
-    def _frozen(self, cur, actor: str) -> bool:
-        return cur.execute(
-            "SELECT 1 FROM agent_freezes WHERE agent=%s AND released_at IS NULL LIMIT 1",
-            (actor,),
-        ).fetchone() is not None
 
     def _require_incident_role(self, cur, principal: Principal) -> None:
         """Quarantine is an incident lever (doc 06 §3): org admins and

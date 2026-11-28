@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field
 from .config import Settings, resolve_bearer_actor, settings_from_env
 from .db import make_pool
 from .principals import Flow, Principal, PrincipalError
-from .service import AccessDenied, MemoryService, NotFound, PolicyUnavailable
+from .policy import PolicyUnavailable
+from .service import AccessDenied, MemoryService, NotFound
 
 
 class FlowBody(BaseModel):

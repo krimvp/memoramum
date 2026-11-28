@@ -19,7 +19,9 @@ src/memoramum/                reference implementation, P5 (ADR-0007):
                               migrations/ = the doc 02 DDL verbatim (plus operational tables);
                               service.py = API core; rest.py / mcp_server.py = the two facades
                               (ADR-0005); scopes.py, events.py, policy.py, retrieval.py =
-                              docs 01/02/05/04; lifecycle.py = the doc 03 rules (judge,
+                              docs 01/02/05/04 (policy.py also owns its store: the
+                              layer stack, document versions, break-glass, and the
+                              fixed write/promotion/forget/confirmer gates); lifecycle.py = the doc 03 rules (judge,
                               reinforcement, promotion) and the tombstone every hard
                               forget shares; pii.py = the doc 06 §4 pipeline;
                               extraction.py = the doc 07 §1 workers; consolidator.py = the
