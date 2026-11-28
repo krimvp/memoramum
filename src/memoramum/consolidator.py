@@ -314,7 +314,8 @@ class Consolidator:
             ).fetchall()
             for row in stale:
                 if row["status"] == "staged":
-                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "held contradiction unresolved")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                      "held contradiction unresolved")
                 cur.execute(
                     "UPDATE contradiction_queue SET resolved_at=%s, resolution='archived'"
                     " WHERE id=%s",
@@ -339,7 +340,8 @@ class Consolidator:
                 (now - timedelta(days=self.settings.staged_idle_archive_days),),
             ).fetchall()
             for row in idle:
-                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "staged and never used")
+                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                  "staged and never used")
             out["staged_idle"] = [str(r["id"]) for r in idle]
 
             # Active, R below threshold → PROPOSE-style event first (so the
@@ -359,7 +361,8 @@ class Consolidator:
                            "retention": lifecycle.retention(row, self.settings, now)})
                     flagged.append(str(row["id"]))
                 elif now - proposal["at"] >= timedelta(days=self.settings.decay_archive_grace_days):
-                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "decayed (R below threshold)")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                      "decayed (R below threshold)")
                     archived.append(str(row["id"]))
             out["decay_flagged"], out["decay_archived"] = flagged, archived
 
@@ -376,18 +379,15 @@ class Consolidator:
             ).fetchall()
             out["ttl"], out["ttl_tombstoned"] = [], []
             for row in expired:
-                layers = policy.load_layers(
-                    cur, org_scope_id=self.settings.org_scope_id,
-                    agent=row["responsible_agent"] or "system:consolidator",
-                    surface=row["surface"], subjects=row["subject_ids"],
-                )
-                override = policy.retention_override(layers, list(row["categories"]))
-                if override and override["expiry_mode"] == "tombstone":
+                mode = policy.expiry_mode(cur, org_scope_id=self.settings.org_scope_id,
+                                          memory=row)
+                if mode == "tombstone":
                     lifecycle.tombstone(cur, self.settings, CONSOLIDATOR, row,
                                         reason="expires_at reached")
                     out["ttl_tombstoned"].append(str(row["id"]))
                 else:
-                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "expires_at reached")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                      "expires_at reached")
                     out["ttl"].append(str(row["id"]))
 
             # Deprecated older than the history-retention window → archive.
@@ -399,7 +399,8 @@ class Consolidator:
                 (now - timedelta(days=self.settings.history_retention_days),),
             ).fetchall()
             for row in stale:
-                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "history retention window passed")
+                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                  "history retention window passed")
             out["history_retention"] = [str(r["id"]) for r in stale]
         return out
 

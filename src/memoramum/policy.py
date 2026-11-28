@@ -585,6 +585,21 @@ def retention_override(layers: list[PolicyLayer], categories: list[str]) -> dict
     return {"ttl_days": ttl, "expiry_mode": mode} if matched else None
 
 
+def expiry_mode(cur, *, org_scope_id: str, memory: dict) -> str:
+    """What reaching `expires_at` does to a stored memory (doc 03 §5):
+    'tombstone' where a retention override on its categories demands hard
+    deletion, else 'archive'. Judged under the layers of the agent that
+    wrote it, on its scope's surface. `memory` carries the row plus its
+    `responsible_agent` and `surface`."""
+    layers = load_layers(
+        cur, org_scope_id=org_scope_id,
+        agent=memory["responsible_agent"] or "system:consolidator",
+        surface=memory["surface"], subjects=memory["subject_ids"],
+    )
+    override = retention_override(layers, list(memory["categories"]))
+    return "tombstone" if override and override["expiry_mode"] == "tombstone" else "archive"
+
+
 # ---------- the policy store (doc 05 §5, doc 07 §5) ----------
 #
 # The engine reads its own tables: `policies` (versioned documents) and
