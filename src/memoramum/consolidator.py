@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
-from . import lifecycle, policy, retrieval
+from . import lifecycle, policy
 from .principals import Flow, Principal
 from .service import MemoryService
 
@@ -325,7 +325,7 @@ class Consolidator:
             # candidacy is visible), archive on a later run past the grace.
             flagged, archived = [], []
             for row in cur.execute("SELECT * FROM memories WHERE status='active'").fetchall():
-                if retrieval.retention(row, self.settings, now) >= self.settings.decay_archive_threshold:
+                if lifecycle.retention(row, self.settings, now) >= self.settings.decay_archive_threshold:
                     continue
                 proposal = cur.execute(
                     "SELECT at FROM memory_events WHERE memory_id=%s AND action='PROPOSE'"
@@ -337,7 +337,7 @@ class Consolidator:
                         cur, CONSOLIDATOR, "PROPOSE", memory_id=str(row["id"]),
                         scope_id=row["scope_id"],
                         details={"proposal": "archive", "reason": "decayed",
-                                 "retention": retrieval.retention(row, self.settings, now)},
+                                 "retention": lifecycle.retention(row, self.settings, now)},
                     )
                     flagged.append(str(row["id"]))
                 elif now - proposal["at"] >= timedelta(days=self.settings.decay_archive_grace_days):

@@ -25,11 +25,11 @@ permission-filtered scope chain — never post-filter an over-fetched set
 
 from __future__ import annotations
 
-import math
 from datetime import datetime, timezone
 from typing import Any
 
 from .config import Settings
+from .lifecycle import retention
 
 _RRF_K = 60
 _LEG_LIMIT = 50
@@ -37,18 +37,6 @@ _LEG_LIMIT = 50
 # HNSW walk stops at ef_search candidates however few survive the filter.
 _ITERATIVE_SCAN_SINCE = (0, 8, 0)
 _iterative_scan: bool | None = None
-
-
-def retention(row: dict[str, Any], settings: Settings, now: datetime | None = None) -> float:
-    """R = exp(-t/S); invariants are exempt (R ≡ 1). Kind-specific time
-    constants: episodic ~4× faster than semantic, procedural ~4× slower."""
-    if row["status"] == "invariant":
-        return 1.0
-    now = now or datetime.now(timezone.utc)
-    t_days = max((now - row["last_accessed_at"]).total_seconds() / 86400.0, 0.0)
-    factor = settings.decay_kind_factor.get(row["kind"], 1.0)
-    s_days = row["strength"] * settings.decay_base_days * factor
-    return math.exp(-t_days / s_days)
 
 
 _SENSITIVITIES = ("public", "internal", "confidential", "restricted")

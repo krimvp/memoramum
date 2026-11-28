@@ -1,5 +1,6 @@
-"""Lifecycle rules (doc 03): reinforcement, staged→active promotion, and
-the contradiction judge.
+"""Lifecycle rules (doc 03): reinforcement, staged→active promotion, decay
+(the retention R that recall scores by and the sweeps archive on), and the
+contradiction judge.
 
 This module holds the *rules*; the service (write path, `memory_reinforce`)
 and the consolidator (batch jobs, doc 07 §2) apply them and emit the
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -40,6 +42,20 @@ AGENT_SIGNALS = ("useful", "wrong")
 
 def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
+
+
+# ---------- decay (doc 03 §5) ----------
+
+def retention(row: dict[str, Any], settings, now: datetime | None = None) -> float:
+    """R = exp(-t/S); invariants are exempt (R ≡ 1). Kind-specific time
+    constants: episodic ~4× faster than semantic, procedural ~4× slower."""
+    if row["status"] == "invariant":
+        return 1.0
+    now = now or datetime.now(timezone.utc)
+    t_days = max((now - row["last_accessed_at"]).total_seconds() / 86400.0, 0.0)
+    factor = settings.decay_kind_factor.get(row["kind"], 1.0)
+    s_days = row["strength"] * settings.decay_base_days * factor
+    return math.exp(-t_days / s_days)
 
 
 # ---------- the contradiction judge ----------

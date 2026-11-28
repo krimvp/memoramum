@@ -1405,7 +1405,7 @@ class MemoryService:
                 ).fetchall()
                 return {
                     "memory": _plain(_public_memory(mem)),
-                    "retention": retrieval.retention(mem, self.settings),
+                    "retention": lifecycle.retention(mem, self.settings),
                     "provenance": _plain({k: prov[k] for k in
                                           ("origin_kind", "responsible_agent", "on_behalf_of",
                                            "justification")}) if prov else None,
