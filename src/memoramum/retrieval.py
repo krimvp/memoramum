@@ -45,16 +45,15 @@ def _candidate_filters(
     kinds: list[str] | None,
     subjects: list[str] | None,
     as_of: datetime | None,
-    read_filter: tuple[str, list] | None,
+    read_filter: tuple[str, list],
     statuses: list[str] | None = None,
 ) -> tuple[str, list]:
     statuses = statuses or ["active", "invariant"] + (["staged"] if include_staged else [])
     where = ["m.scope_id = ANY(%s)"]
     params: list = [None]  # scope chain patched in by caller
-    if read_filter is not None:
-        # The read policy's gates (doc 05 §4.2), applied as given.
-        where.append(read_filter[0])
-        params += read_filter[1]
+    # The read policy's gates (doc 05 §4.2), applied as given.
+    where.append(read_filter[0])
+    params += read_filter[1]
     # Quarantined lineage is excluded from ALL retrieval pending review
     # (doc 06 §3) — an exclusion joined at read time, not a status: the
     # doc 02 status enum stays what it is.
@@ -128,7 +127,7 @@ def invariants(
     cur,
     *,
     scope_chain: list[str],
-    read_filter: tuple[str, list] | None = None,
+    read_filter: tuple[str, list],
     limit: int = 25,
 ) -> list[dict[str, Any]]:
     """The pinned tier (doc 03 §1): invariants are *always* included in
@@ -161,15 +160,15 @@ def search(
     kinds: list[str] | None = None,
     subjects: list[str] | None = None,
     include_staged: bool = True,
-    read_filter: tuple[str, list] | None = None,
+    read_filter: tuple[str, list],
     as_of: datetime | None = None,
     weights: dict[str, float] | None = None,
     limit: int = 8,
 ) -> list[dict[str, Any]]:
     """Returns memory rows with a `score` key, best first. Empty when the
     query admits no candidate — that is an answer, not a failure.
-    `read_filter` is the read policy's gate predicate; without one no read
-    gate applies."""
+    `read_filter` is the read policy's gate predicate, required so no caller
+    reads without choosing its gates (doc 05 §1: default-deny)."""
     if not scope_chain:
         return []
     where, params = _candidate_filters(

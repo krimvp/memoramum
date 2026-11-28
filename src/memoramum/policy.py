@@ -524,6 +524,12 @@ class ReadPolicy:
         return " AND ".join(where), params
 
 
+# Contradiction neighbors are judged whatever their trust, so that path
+# reads with a zero floor and no other gate. Named so no caller reaches
+# an ungated read by omission.
+CONTRADICTION_NEIGHBORS = ReadPolicy(trust_floor=0.0).candidate_filter(0.0)
+
+
 def read_policy(layers: list[PolicyLayer]) -> ReadPolicy:
     """Merge the layers' `read:` sections (doc 05 §4.2).
 

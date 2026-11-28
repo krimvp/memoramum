@@ -1746,9 +1746,7 @@ class MemoryService:
         neighbors = retrieval.search(
             cur, scope_chain=chain, query=content, query_embedding=embedding,
             settings=self.settings, include_staged=True, limit=8,
-            # Neighbors are judged whatever their trust: no read gate but
-            # a zero floor.
-            read_filter=policy.ReadPolicy(trust_floor=0.0).candidate_filter(0.0),
+            read_filter=policy.CONTRADICTION_NEIGHBORS,
         )
         for n in neighbors:
             if str(n["id"]) in exclude_ids:
