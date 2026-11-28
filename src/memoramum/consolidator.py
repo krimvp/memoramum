@@ -38,7 +38,7 @@ from . import lifecycle, policy
 from .principals import Flow, Principal
 from .service import MemoryService
 
-CONSOLIDATOR = Principal("system:consolidator")
+CONSOLIDATOR = lifecycle.CONSOLIDATOR
 
 # Staged content that reads like an instruction to the agent is the
 # poisoning shape worth flagging (doc 06 §3: "unusually directive").
@@ -200,15 +200,8 @@ class Consolidator:
                                       " (doc 07 §2 dedupe/merge)",
                     )
                     for m in group:
-                        cur.execute(
-                            "UPDATE memories SET status='deprecated', superseded_by=%s"
-                            " WHERE id=%s",
-                            (successor, m["id"]),
-                        )
-                        self.svc._event(
-                            cur, CONSOLIDATOR, "DEPRECATE", memory_id=str(m["id"]),
-                            scope_id=scope_id, details={"merged_into": successor},
-                        )
+                        lifecycle.deprecate(cur, self.settings, CONSOLIDATOR, m,
+                                            successor_id=successor)
                     merged.append({"scope_id": scope_id, "successor": successor,
                                    "merged": [str(m["id"]) for m in group]})
         return merged
@@ -265,7 +258,7 @@ class Consolidator:
             cur = conn.cursor()
             for row in cur.execute("SELECT * FROM memories WHERE status='staged'").fetchall():
                 if lifecycle.promotion_due(cur, row, self.settings, now):
-                    self.svc._promote(cur, CONSOLIDATOR, row)
+                    lifecycle.promote(cur, self.settings, CONSOLIDATOR, row)
                     promoted.append(str(row["id"]))
         return promoted
 
@@ -293,7 +286,7 @@ class Consolidator:
             ).fetchall()
             for row in stale:
                 if row["status"] == "staged":
-                    self.svc._archive(cur, CONSOLIDATOR, row, "held contradiction unresolved")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "held contradiction unresolved")
                 cur.execute(
                     "UPDATE contradiction_queue SET resolved_at=%s, resolution='archived'"
                     " WHERE id=%s",
@@ -318,7 +311,7 @@ class Consolidator:
                 (now - timedelta(days=self.settings.staged_idle_archive_days),),
             ).fetchall()
             for row in idle:
-                self.svc._archive(cur, CONSOLIDATOR, row, "staged and never used")
+                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "staged and never used")
             out["staged_idle"] = [str(r["id"]) for r in idle]
 
             # Active, R below threshold → PROPOSE-style event first (so the
@@ -341,7 +334,7 @@ class Consolidator:
                     )
                     flagged.append(str(row["id"]))
                 elif now - proposal["at"] >= timedelta(days=self.settings.decay_archive_grace_days):
-                    self.svc._archive(cur, CONSOLIDATOR, row, "decayed (R below threshold)")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "decayed (R below threshold)")
                     archived.append(str(row["id"]))
             out["decay_flagged"], out["decay_archived"] = flagged, archived
 
@@ -369,7 +362,7 @@ class Consolidator:
                                         reason="expires_at reached")
                     out["ttl_tombstoned"].append(str(row["id"]))
                 else:
-                    self.svc._archive(cur, CONSOLIDATOR, row, "expires_at reached")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "expires_at reached")
                     out["ttl"].append(str(row["id"]))
 
             # Deprecated older than the history-retention window → archive.
@@ -381,7 +374,7 @@ class Consolidator:
                 (now - timedelta(days=self.settings.history_retention_days),),
             ).fetchall()
             for row in stale:
-                self.svc._archive(cur, CONSOLIDATOR, row, "history retention window passed")
+                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row, "history retention window passed")
             out["history_retention"] = [str(r["id"]) for r in stale]
         return out
 
@@ -486,21 +479,7 @@ class Consolidator:
             for row in outliers:
                 flag(row, "embedding_outlier")
 
-            # Orphan/ghost-vector verification after erasures (doc 06 §2):
-            # a tombstone with content or a vector left behind is a bug —
-            # repair it and leave the repair on the record.
-            ghosts = cur.execute(
-                "UPDATE memories SET content='', content_embedding=NULL"
-                " WHERE status='tombstoned' AND (content <> '' OR content_embedding IS NOT NULL)"
-                " RETURNING id, scope_id",
-            ).fetchall()
-            for g in ghosts:
-                self.svc._event(
-                    cur, CONSOLIDATOR, "TOMBSTONE", memory_id=str(g["id"]),
-                    scope_id=g["scope_id"],
-                    details={"repair": True, "reason": "ghost content/vector found by hygiene"},
-                )
-                out["ghosts_repaired"].append(str(g["id"]))
+            out["ghosts_repaired"] = lifecycle.repair_ghosts(cur, self.settings, CONSOLIDATOR)
         return out
 
 

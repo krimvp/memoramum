@@ -2,11 +2,14 @@
 (the retention R that recall scores by and the sweeps archive on), and the
 contradiction judge.
 
-This module holds the *rules*; the service (write path, `memory_reinforce`)
-and the consolidator (batch jobs, doc 07 §2) apply them and emit the
-events. The one transition kept here is the tombstone: every hard-forget
-path (memory_forget, quarantine review, the TTL sweep, erasure) runs it,
-so none of them can drop the content without its TOMBSTONE event. Judging whether two memories state conflicting facts is LLM-shaped
+This module holds the rules and the transitions that enact them. Every
+lifecycle change (promote, reinforce, supersede, deprecate, archive,
+reject, forget, tombstone) is one function here that writes the row and
+appends its event together, so no caller can make a change the log does
+not see. The service (write path, review, `memory_reinforce`) and the
+consolidator (batch jobs, doc 07 §2) decide when a transition runs.
+
+Judging whether two memories state conflicting facts is LLM-shaped
 work; like the embedder, it hides behind a one-method interface with
 deterministic local implementations for dev and tests. The System One
 judge (`jev`, ADR-0019) is the model judge behind the same seam.
@@ -334,6 +337,167 @@ def independent_evidence(cur, memory_id: str, new_episode_ids: list[str]) -> boo
     return any(r["author"] not in authors or r["day"] not in days for r in fresh)
 
 
+# ---------- the transitions (doc 03 §1–6) ----------
+#
+# Every change to a memory's lifecycle state is one function here that
+# makes the change and appends its event in the same transaction
+# (ADR-0006: every change is recorded). Callers decide *whether* a
+# transition happens; none of them writes the row or the event itself.
+
+# Micro-run promotions (doc 07 §2: "event-triggered micro-runs") act as the
+# consolidator even when they fire inline on the write path.
+CONSOLIDATOR = Principal("system:consolidator")
+
+
+def _record(cur, settings, principal: Principal, action: str, mem: dict[str, Any],
+            details: dict[str, Any]) -> None:
+    events.append(
+        cur, actor=principal.actor, on_behalf_of=principal.on_behalf_of, action=action,
+        memory_id=str(mem["id"]), scope_id=mem["scope_id"], details=details,
+        hash_chain_families=settings.hash_chain_families,
+    )
+
+
+def reinforce(cur, settings, principal: Principal, mem: dict[str, Any], signal: str,
+              details: dict[str, Any]) -> None:
+    """One reinforcement signal (doc 03 §5). `useful` and `re_observation`
+    raise strength and reset t (REINFORCE); `confirm` also lifts confidence
+    and is the human's CONFIRM; `wrong` lowers confidence and queues
+    contradiction review — doubt is a review item, not a forget power."""
+    if signal == "wrong":
+        cur.execute(
+            "UPDATE memories SET confidence = greatest(0.05, confidence - 0.2) WHERE id=%s",
+            (mem["id"],),
+        )
+        cur.execute(
+            "INSERT INTO contradiction_queue (contradicted_id, queued_by) VALUES (%s,%s)",
+            (mem["id"], principal.actor),
+        )
+        _record(cur, settings, principal, "REINFORCE", mem,
+                {**details, "queued": "contradiction_review"})
+    elif signal == "confirm":
+        cur.execute(
+            "UPDATE memories SET strength = strength + %s,"
+            " confidence = greatest(confidence, 0.9), last_accessed_at = now()"
+            " WHERE id=%s",
+            (REINFORCEMENT["confirm"], mem["id"]),
+        )
+        _record(cur, settings, principal, "CONFIRM", mem, details)
+    else:
+        cur.execute(
+            "UPDATE memories SET strength = strength + %s, last_accessed_at = now()"
+            " WHERE id=%s",
+            (REINFORCEMENT[signal], mem["id"]),
+        )
+        _record(cur, settings, principal, "REINFORCE", mem, details)
+
+
+def reobserve(cur, settings, principal: Principal, flow, dup: dict[str, Any], *,
+              confirm: bool, episode_ids: list[str]) -> tuple[str, str] | None:
+    """A write that restates a known memory reinforces it (doc 03 §4): an
+    explicit ask confirms it; anything else is a re-observation, counted
+    only from an independent episode. Returns (signal, status after), or
+    None when nothing counted."""
+    dup_id = str(dup["id"])
+    if not confirm and not independent_evidence(cur, dup_id, episode_ids):
+        return None
+    for eid in episode_ids:  # reinforcement events name their episodes (doc 06 §3)
+        cur.execute(
+            "INSERT INTO memory_derivations (memory_id, source_type, source_id)"
+            " VALUES (%s,'episode',%s) ON CONFLICT DO NOTHING",
+            (dup_id, eid),
+        )
+    signal = "confirm" if confirm else "re_observation"
+    reinforce(cur, settings, principal, dup, signal,
+              {"signal": signal, "episodes": episode_ids,
+               "surface": flow.surface, "session": flow.session_id})
+    status = dup["status"]
+    if status == "staged" and maybe_promote(cur, settings, dup_id):
+        status = "active"
+    return signal, status
+
+
+def promote(cur, settings, principal: Principal, mem: dict[str, Any]) -> None:
+    cur.execute("UPDATE memories SET status='active' WHERE id=%s", (mem["id"],))
+    _record(cur, settings, principal, "PROMOTE_STATUS", mem,
+            {"from": mem["status"], "to": "active"})
+
+
+def maybe_promote(cur, settings, memory_id: str) -> bool:
+    """Micro-run of the consolidator's status-promotion job
+    (doc 07 §2: event-triggered micro-runs on reinforcement)."""
+    mem = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
+    if mem is None or not promotion_due(cur, mem, settings):
+        return False
+    promote(cur, settings, CONSOLIDATOR, mem)
+    return True
+
+
+def archive(cur, settings, principal: Principal, mem: dict[str, Any], reason: str) -> None:
+    cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
+    _record(cur, settings, principal, "ARCHIVE", mem, {"from": mem["status"], "reason": reason})
+
+
+def reject(cur, settings, principal: Principal, mem: dict[str, Any],
+           details: dict[str, Any]) -> None:
+    """A human turns a staged memory down (doc 03 §4): it leaves to archive."""
+    cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
+    _record(cur, settings, principal, "REJECT", mem, details)
+
+
+def supersede(cur, settings, principal: Principal, old: dict[str, Any], *,
+              successor_id: str, invalid_at: datetime) -> None:
+    """Close the validity window and link the successor (doc 03 §3):
+    content is never edited on contradiction (ADR-0001)."""
+    old_id = str(old["id"])
+    cur.execute(
+        "UPDATE memories SET status='deprecated', invalid_at=%s, superseded_by=%s"
+        " WHERE id=%s",
+        (invalid_at, successor_id, old_id),
+    )
+    cur.execute(  # the successor derives from the contradicted memory too
+        "INSERT INTO memory_derivations (memory_id, source_type, source_id)"
+        " VALUES (%s,'memory',%s) ON CONFLICT DO NOTHING",
+        (successor_id, old_id),
+    )
+    _record(cur, settings, principal, "SUPERSEDE", old,
+            {"superseded_by": successor_id, "invalid_at": invalid_at.isoformat()})
+
+
+def close_validity(cur, settings, principal: Principal, mem: dict[str, Any], *,
+                   invalid_at: datetime, details: dict[str, Any]) -> None:
+    """keep_both (doc 07 §2): the memory stays active but describes a fact
+    that ended (doc 03 preamble), so it leaves current recall."""
+    cur.execute("UPDATE memories SET invalid_at=%s WHERE id=%s", (invalid_at, mem["id"]))
+    _record(cur, settings, principal, "CONFIRM", mem,
+            {**details, "invalid_at": invalid_at.isoformat()})
+
+
+def deprecate(cur, settings, principal: Principal, mem: dict[str, Any], *,
+              successor_id: str) -> None:
+    """A duplicate merged into a consolidated successor (doc 07 §2)."""
+    cur.execute(
+        "UPDATE memories SET status='deprecated', superseded_by=%s WHERE id=%s",
+        (successor_id, mem["id"]),
+    )
+    _record(cur, settings, principal, "DEPRECATE", mem, {"merged_into": successor_id})
+
+
+def forget(cur, settings, principal: Principal, mem: dict[str, Any], *, mode: str,
+           reason: str, via: str | None = None) -> str:
+    """memory_forget enacted (doc 03 §6): FORGET is the intent event; then
+    archive, or tombstone. Returns the status the memory ends in."""
+    details = {"mode": mode, "reason": reason, "from": mem["status"]}
+    if via:
+        details["via"] = via
+    _record(cur, settings, principal, "FORGET", mem, details)
+    if mode == "tombstone":
+        tombstone(cur, settings, principal, mem, reason=reason or "user forget")
+        return "tombstoned"
+    cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
+    return "archived"
+
+
 # ---------- the tombstone (doc 03 §6, doc 06 §2) ----------
 
 def tombstone(cur, settings, principal: Principal, mem: dict[str, Any], **details) -> None:
@@ -345,9 +509,19 @@ def tombstone(cur, settings, principal: Principal, mem: dict[str, Any], **detail
         " WHERE id=%s",
         (mem["id"],),
     )
-    events.append(
-        cur, actor=principal.actor, on_behalf_of=principal.on_behalf_of, action="TOMBSTONE",
-        memory_id=str(mem["id"]), scope_id=mem["scope_id"],
-        details={"from": mem["status"], **details},
-        hash_chain_families=settings.hash_chain_families,
-    )
+    _record(cur, settings, principal, "TOMBSTONE", mem, {"from": mem["status"], **details})
+
+
+def repair_ghosts(cur, settings, principal: Principal) -> list[str]:
+    """Orphan/ghost-vector verification after erasures (doc 06 §2): a
+    tombstone with content or a vector left behind is a bug — repair it
+    and leave the repair on the record."""
+    ghosts = cur.execute(
+        "UPDATE memories SET content='', content_embedding=NULL"
+        " WHERE status='tombstoned' AND (content <> '' OR content_embedding IS NOT NULL)"
+        " RETURNING id, scope_id",
+    ).fetchall()
+    for g in ghosts:
+        _record(cur, settings, principal, "TOMBSTONE", g,
+                {"repair": True, "reason": "ghost content/vector found by hygiene"})
+    return [str(g["id"]) for g in ghosts]

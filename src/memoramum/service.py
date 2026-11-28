@@ -48,10 +48,6 @@ from .principals import Flow, Principal
 KINDS = ("semantic", "episodic", "procedural", "profile")
 ORIGIN_KINDS = ("explicit_user_ask", "llm_inferred", "agent_observed", "consolidated", "imported")
 
-# Micro-run promotions (doc 07 §2: "event-triggered micro-runs") act as the
-# consolidator even when they fire inline on the write path.
-CONSOLIDATOR = Principal("system:consolidator")
-
 # Entry status by origin (doc 03 §2). `consolidated` additionally
 # inherits the weakest input tier — staged if any source memory was
 # staged (_enact_write).
@@ -489,26 +485,20 @@ class MemoryService:
                 " held for consolidation review (doc 03 §3)"
             )
         elif contradicted is not None:
-            self._supersede(cur, principal, contradicted, successor_id=memory_id,
-                            invalid_at=self._evidence_time(cur, episode_ids))
+            lifecycle.supersede(cur, self.settings, principal, contradicted,
+                                successor_id=memory_id,
+                                invalid_at=self._evidence_time(cur, episode_ids))
             response["reason"] += f"; supersedes memory {old_id} (validity window closed)"
 
         if confirmed_by is not None:
             # An approved `ask` is an explicit confirmation (doc 03 §4):
             # CONFIRM by the human, and unheld staged entries earn active
             # on the spot.
-            cur.execute(
-                "UPDATE memories SET strength = strength + %s,"
-                " confidence = greatest(confidence, 0.9), last_accessed_at = now()"
-                " WHERE id=%s",
-                (lifecycle.REINFORCEMENT["confirm"], memory_id),
-            )
-            self._event(cur, Principal(confirmed_by), "CONFIRM", memory_id=memory_id,
-                        scope_id=target_scope,
-                        details={"via": "ask", "relayed_by": principal.actor})
+            row = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
+            lifecycle.reinforce(cur, self.settings, Principal(confirmed_by), row, "confirm",
+                                {"via": "ask", "relayed_by": principal.actor})
             if status == "staged" and not hold:
-                row = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
-                self._promote(cur, Principal(confirmed_by), row)
+                lifecycle.promote(cur, self.settings, Principal(confirmed_by), row)
                 response["status"] = "active"
         return response
 
@@ -526,29 +516,11 @@ class MemoryService:
             mem = self._get_readable_memory(cur, principal, memory_id)
             if mem["status"] not in ("staged", "active", "invariant"):
                 raise ValueError(f"cannot reinforce a {mem['status']} memory")
-            details = {"signal": signal, "note": note,
-                       "surface": flow.surface, "session": flow.session_id}
+            lifecycle.reinforce(cur, self.settings, principal, mem, signal,
+                                {"signal": signal, "note": note,
+                                 "surface": flow.surface, "session": flow.session_id})
             if signal == "useful":
-                cur.execute(
-                    "UPDATE memories SET strength = strength + %s, last_accessed_at = now()"
-                    " WHERE id=%s",
-                    (lifecycle.REINFORCEMENT["useful"], memory_id),
-                )
-            else:  # wrong: doubt is a review item, not an agent forget power
-                cur.execute(
-                    "UPDATE memories SET confidence = greatest(0.05, confidence - 0.2)"
-                    " WHERE id=%s",
-                    (memory_id,),
-                )
-                cur.execute(
-                    "INSERT INTO contradiction_queue (contradicted_id, queued_by) VALUES (%s,%s)",
-                    (memory_id, principal.actor),
-                )
-                details["queued"] = "contradiction_review"
-            self._event(cur, principal, "REINFORCE", memory_id=memory_id,
-                        scope_id=mem["scope_id"], details=details)
-            if signal == "useful":
-                self._maybe_promote(cur, memory_id)
+                lifecycle.maybe_promote(cur, self.settings, memory_id)
             row = cur.execute(
                 "SELECT status, strength, confidence FROM memories WHERE id=%s", (memory_id,)
             ).fetchone()
@@ -730,10 +702,11 @@ class MemoryService:
                     details={"via": "forget", "pending_id": str(pending_id), "note": note,
                              "relayed_by": principal.actor if principal.kind == "agent" else None},
                 )
-                out = self._enact_forget(cur, requester, mem, mode=payload["mode"],
-                                         reason=payload.get("reason", ""), via="ask")
+                status = lifecycle.forget(cur, self.settings, requester, mem,
+                                          mode=payload["mode"],
+                                          reason=payload.get("reason", ""), via="ask")
                 return {"pending_id": str(pending_id), "approved": True, "action": "forget",
-                        **out}
+                        "memory_id": str(mem["id"]), "status": status}
 
             mem = cur.execute(
                 "SELECT * FROM memories WHERE id=%s", (payload["memory_id"],)
@@ -842,25 +815,18 @@ class MemoryService:
                         f"memory has a held contradiction (queue item {held['id']});"
                         " resolve it instead of confirming directly"
                     )
-                cur.execute(
-                    "UPDATE memories SET strength = strength + %s,"
-                    " confidence = greatest(confidence, 0.9), last_accessed_at = now()"
-                    " WHERE id=%s",
-                    (lifecycle.REINFORCEMENT["confirm"], memory_id),
-                )
-                self._event(cur, principal, "CONFIRM", memory_id=memory_id,
-                            scope_id=mem["scope_id"], details={"via": "review", "note": note})
-                self._promote(cur, principal, mem)
+                lifecycle.reinforce(cur, self.settings, principal, mem, "confirm",
+                                    {"via": "review", "note": note})
+                lifecycle.promote(cur, self.settings, principal, mem)
                 new_status = "active"
             else:
-                cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (memory_id,))
                 cur.execute(
                     "UPDATE contradiction_queue SET resolved_at=now(), resolution='reject',"
                     " note=%s WHERE challenger_id=%s AND resolved_at IS NULL",
                     (note, memory_id),
                 )
-                self._event(cur, principal, "REJECT", memory_id=memory_id,
-                            scope_id=mem["scope_id"], details={"via": "review", "note": note})
+                lifecycle.reject(cur, self.settings, principal, mem,
+                                 {"via": "review", "note": note})
                 new_status = "archived"
             return {"memory_id": memory_id, "action": action, "status": new_status}
 
@@ -922,22 +888,12 @@ class MemoryService:
             details = {"resolution": resolution, "queue_id": str(queue_id), "note": note}
             if resolution == "reject":
                 if challenger is not None and challenger["status"] == "staged":
-                    cur.execute("UPDATE memories SET status='archived' WHERE id=%s",
-                                (challenger["id"],))
-                    self._event(cur, principal, "REJECT", memory_id=str(challenger["id"]),
-                                scope_id=challenger["scope_id"], details=details)
+                    lifecycle.reject(cur, self.settings, principal, challenger, details)
             else:
                 # The human accepted the challenger: explicit confirmation.
-                cur.execute(
-                    "UPDATE memories SET strength = strength + %s,"
-                    " confidence = greatest(confidence, 0.9), last_accessed_at = now()"
-                    " WHERE id=%s",
-                    (lifecycle.REINFORCEMENT["confirm"], challenger["id"]),
-                )
-                self._event(cur, principal, "CONFIRM", memory_id=str(challenger["id"]),
-                            scope_id=challenger["scope_id"], details=details)
+                lifecycle.reinforce(cur, self.settings, principal, challenger, "confirm", details)
                 if challenger["status"] == "staged":
-                    self._promote(cur, principal, challenger)
+                    lifecycle.promote(cur, self.settings, principal, challenger)
                 if invalid_at is None:
                     src = [str(r["source_id"]) for r in cur.execute(
                         "SELECT source_id FROM memory_derivations"
@@ -946,17 +902,12 @@ class MemoryService:
                     ).fetchall()]
                     invalid_at = self._evidence_time(cur, src)
                 if resolution == "supersede":
-                    self._supersede(cur, principal, old, successor_id=str(challenger["id"]),
-                                    invalid_at=invalid_at)
-                else:
-                    # keep_both: both facts stand, with validity windows —
-                    # the old one stays active but describes a fact that
-                    # ended (doc 03 preamble), so it leaves current recall.
-                    cur.execute("UPDATE memories SET invalid_at=%s WHERE id=%s",
-                                (invalid_at, old["id"]))
-                    self._event(cur, principal, "CONFIRM", memory_id=str(old["id"]),
-                                scope_id=old["scope_id"],
-                                details={**details, "invalid_at": invalid_at.isoformat()})
+                    lifecycle.supersede(cur, self.settings, principal, old,
+                                        successor_id=str(challenger["id"]),
+                                        invalid_at=invalid_at)
+                else:  # keep_both: both facts stand, with validity windows
+                    lifecycle.close_validity(cur, self.settings, principal, old,
+                                             invalid_at=invalid_at, details=details)
             cur.execute(
                 "UPDATE contradiction_queue SET resolved_at=now(), resolution=%s, note=%s"
                 " WHERE id=%s",
@@ -1041,8 +992,8 @@ class MemoryService:
                 ).fetchone()
                 response.update(ask_prompt=prompt, pending_id=str(pending["id"]))
                 return response
-            enacted = self._enact_forget(cur, principal, mem, mode=mode, reason=reason)
-            response.update(enacted)
+            response.update(memory_id=memory_id, status=lifecycle.forget(
+                cur, self.settings, principal, mem, mode=mode, reason=reason))
             return response
 
     def quarantine(
@@ -1685,24 +1636,6 @@ class MemoryService:
             cur, [self.settings.org_scope_id], "owner", principal.actor
         )
 
-    def _enact_forget(
-        self, cur, principal: Principal, mem: dict, *, mode: str, reason: str,
-        via: str | None = None,
-    ) -> dict:
-        """FORGET is the intent event; tombstoning additionally leaves the
-        content-free TOMBSTONE marker (doc 06 §2)."""
-        details = {"mode": mode, "reason": reason, "from": mem["status"]}
-        if via:
-            details["via"] = via
-        self._event(cur, principal, "FORGET", memory_id=str(mem["id"]),
-                    scope_id=mem["scope_id"], details=details)
-        if mode == "tombstone":
-            lifecycle.tombstone(cur, self.settings, principal, mem,
-                                reason=reason or "user forget")
-            return {"memory_id": str(mem["id"]), "status": "tombstoned"}
-        cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
-        return {"memory_id": str(mem["id"]), "status": "archived"}
-
     def _require_incident_role(self, cur, principal: Principal) -> None:
         """Quarantine is an incident lever (doc 06 §3): org admins and
         auditors only."""
@@ -1822,36 +1755,17 @@ class MemoryService:
         self, cur, principal: Principal, flow: Flow, dup: dict, *,
         origin_kind: str, episode_ids: list[str], verdict,
     ) -> dict:
-        """The write became a reinforcement (doc 03 §4): an explicit ask
-        that restates a known memory confirms it; anything else counts as a
-        re-observation — but only from an independent episode."""
+        """The write became a reinforcement (doc 03 §4)."""
         dup_id = str(dup["id"])
-        confirm = origin_kind == "explicit_user_ask"
-        if not confirm and not lifecycle.independent_evidence(cur, dup_id, episode_ids):
+        counted = lifecycle.reobserve(
+            cur, self.settings, principal, flow, dup,
+            confirm=origin_kind == "explicit_user_ask", episode_ids=episode_ids,
+        )
+        if counted is None:
             return {"decision": verdict.decision, "memory_id": dup_id, "status": dup["status"],
                     "ask_prompt": None, "rule_id": verdict.rule_id, "deduplicated": True,
                     "reason": "already known; not an independent re-observation (doc 03 §4)"}
-        for eid in episode_ids:  # reinforcement events name their episodes (doc 06 §3)
-            cur.execute(
-                "INSERT INTO memory_derivations (memory_id, source_type, source_id)"
-                " VALUES (%s,'episode',%s) ON CONFLICT DO NOTHING",
-                (dup_id, eid),
-            )
-        signal = "confirm" if confirm else "re_observation"
-        cur.execute(
-            "UPDATE memories SET strength = strength + %s, last_accessed_at = now(),"
-            " confidence = greatest(confidence, %s) WHERE id=%s",
-            (lifecycle.REINFORCEMENT[signal], 0.9 if confirm else 0.0, dup_id),
-        )
-        action = "CONFIRM" if confirm else "REINFORCE"
-        self._event(
-            cur, principal, action, memory_id=dup_id, scope_id=dup["scope_id"],
-            details={"signal": signal, "episodes": episode_ids,
-                     "surface": flow.surface, "session": flow.session_id},
-        )
-        status = dup["status"]
-        if status == "staged" and self._maybe_promote(cur, dup_id):
-            status = "active"
+        signal, status = counted
         return {"decision": verdict.decision, "memory_id": dup_id, "status": status,
                 "ask_prompt": None, "rule_id": verdict.rule_id, "deduplicated": True,
                 "reason": f"duplicate of an existing memory: reinforced ({signal}, doc 03 §4)"}
@@ -1871,27 +1785,6 @@ class MemoryService:
                 return n
         return None
 
-    def _supersede(
-        self, cur, principal: Principal, old: dict, *, successor_id: str, invalid_at: datetime,
-    ) -> None:
-        """Close the validity window and link the successor (doc 03 §3):
-        content is never edited on contradiction (ADR-0001)."""
-        old_id = str(old["id"])
-        cur.execute(
-            "UPDATE memories SET status='deprecated', invalid_at=%s, superseded_by=%s"
-            " WHERE id=%s",
-            (invalid_at, successor_id, old_id),
-        )
-        cur.execute(  # the successor derives from the contradicted memory too
-            "INSERT INTO memory_derivations (memory_id, source_type, source_id)"
-            " VALUES (%s,'memory',%s) ON CONFLICT DO NOTHING",
-            (successor_id, old_id),
-        )
-        self._event(
-            cur, principal, "SUPERSEDE", memory_id=old_id, scope_id=old["scope_id"],
-            details={"superseded_by": successor_id, "invalid_at": invalid_at.isoformat()},
-        )
-
     def _evidence_time(self, cur, episode_ids: list[str]) -> datetime:
         """invalid_at default: the new evidence's occurred_at (doc 03 §3)."""
         if episode_ids:
@@ -1902,29 +1795,6 @@ class MemoryService:
             if row["t"] is not None:
                 return row["t"]
         return datetime.now(timezone.utc)
-
-    def _maybe_promote(self, cur, memory_id: str) -> bool:
-        """Micro-run of the consolidator's status-promotion job
-        (doc 07 §2: event-triggered micro-runs on reinforcement)."""
-        mem = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
-        if mem is None or not lifecycle.promotion_due(cur, mem, self.settings):
-            return False
-        self._promote(cur, CONSOLIDATOR, mem)
-        return True
-
-    def _promote(self, cur, principal: Principal, mem: dict) -> None:
-        cur.execute("UPDATE memories SET status='active' WHERE id=%s", (mem["id"],))
-        self._event(
-            cur, principal, "PROMOTE_STATUS", memory_id=str(mem["id"]),
-            scope_id=mem["scope_id"], details={"from": mem["status"], "to": "active"},
-        )
-
-    def _archive(self, cur, principal: Principal, mem: dict, reason: str) -> None:
-        cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
-        self._event(
-            cur, principal, "ARCHIVE", memory_id=str(mem["id"]), scope_id=mem["scope_id"],
-            details={"from": mem["status"], "reason": reason},
-        )
 
     def _require_reviewer(self, cur, principal: Principal, scope_id: str) -> None:
         """Triage and confirmations are human actions: the reviewing user
