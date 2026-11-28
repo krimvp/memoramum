@@ -1210,7 +1210,8 @@ class MemoryService:
                             scope_id=mem["scope_id"],
                             details={"request_id": str(request_id), "note": note})
             else:
-                self._tombstone(cur, principal, mem, f"quarantine review: {note or 'poisoned'}")
+                lifecycle.tombstone(cur, self.settings, principal, mem,
+                                    reason=f"quarantine review: {note or 'poisoned'}")
             cur.execute(
                 "UPDATE quarantine_items SET resolved_at=now(), resolution=%s,"
                 " resolved_by=%s, note=%s WHERE request_id=%s AND memory_id=%s",
@@ -1896,18 +1897,6 @@ class MemoryService:
             cur, [self.settings.org_scope_id], "owner", principal.actor
         )
 
-    def _tombstone(self, cur, principal: Principal, mem: dict, reason: str) -> None:
-        """Hard-forget path 3 (doc 03 §6): content, embedding and (via the
-        generated column) tsv physically go; a content-free TOMBSTONE
-        event keeps the audit chain intact (doc 06 §2)."""
-        cur.execute(
-            "UPDATE memories SET status='tombstoned', content='', content_embedding=NULL"
-            " WHERE id=%s",
-            (mem["id"],),
-        )
-        self._event(cur, principal, "TOMBSTONE", memory_id=str(mem["id"]),
-                    scope_id=mem["scope_id"], details={"from": mem["status"], "reason": reason})
-
     def _enact_forget(
         self, cur, principal: Principal, mem: dict, *, mode: str, reason: str,
         via: str | None = None,
@@ -1920,7 +1909,8 @@ class MemoryService:
         self._event(cur, principal, "FORGET", memory_id=str(mem["id"]),
                     scope_id=mem["scope_id"], details=details)
         if mode == "tombstone":
-            self._tombstone(cur, principal, mem, reason or "user forget")
+            lifecycle.tombstone(cur, self.settings, principal, mem,
+                                reason=reason or "user forget")
             return {"memory_id": str(mem["id"]), "status": "tombstoned"}
         cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
         return {"memory_id": str(mem["id"]), "status": "archived"}

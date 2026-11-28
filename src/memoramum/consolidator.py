@@ -364,7 +364,8 @@ class Consolidator:
                 )
                 override = policy.retention_override(layers, list(row["categories"]))
                 if override and override["expiry_mode"] == "tombstone":
-                    self.svc._tombstone(cur, CONSOLIDATOR, row, "expires_at reached")
+                    lifecycle.tombstone(cur, self.settings, CONSOLIDATOR, row,
+                                        reason="expires_at reached")
                     out["ttl_tombstoned"].append(str(row["id"]))
                 else:
                     self.svc._archive(cur, CONSOLIDATOR, row, "expires_at reached")

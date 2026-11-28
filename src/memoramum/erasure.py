@@ -36,7 +36,7 @@ import hmac
 import json
 from datetime import datetime, timezone
 
-from . import pii
+from . import lifecycle, pii
 
 
 def derived_closure(cur, seed_memory_ids: set[str]) -> set[str]:
@@ -110,16 +110,8 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
 
     # 3 + 4. Hard-delete content and tombstone, with the content-free marker.
     for row in rows:
-        cur.execute(
-            "UPDATE memories SET status='tombstoned', content='', content_embedding=NULL"
-            " WHERE id=%s",
-            (row["id"],),
-        )
-        svc._event(
-            cur, principal, "TOMBSTONE", memory_id=str(row["id"]), scope_id=row["scope_id"],
-            details={"from": row["status"], "legal_basis": legal_basis,
-                     "erasure_request": request_id},
-        )
+        lifecycle.tombstone(cur, svc.settings, principal, row,
+                            legal_basis=legal_basis, erasure_request=request_id)
     episodes_scrubbed = cur.execute(
         "UPDATE episodes SET content=NULL WHERE author=%s AND content IS NOT NULL"
         " RETURNING id",

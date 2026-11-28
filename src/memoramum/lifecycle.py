@@ -3,7 +3,9 @@ the contradiction judge.
 
 This module holds the *rules*; the service (write path, `memory_reinforce`)
 and the consolidator (batch jobs, doc 07 §2) apply them and emit the
-events. Judging whether two memories state conflicting facts is LLM-shaped
+events. The one transition kept here is the tombstone: every hard-forget
+path (memory_forget, quarantine review, the TTL sweep, erasure) runs it,
+so none of them can drop the content without its TOMBSTONE event. Judging whether two memories state conflicting facts is LLM-shaped
 work; like the embedder, it hides behind a one-method interface with
 deterministic local implementations for dev and tests. The System One
 judge (`jev`, ADR-0019) is the model judge behind the same seam.
@@ -20,6 +22,9 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
+
+from . import events
+from .principals import Principal
 
 log = logging.getLogger(__name__)
 
@@ -311,3 +316,22 @@ def independent_evidence(cur, memory_id: str, new_episode_ids: list[str]) -> boo
         (new_episode_ids,),
     ).fetchall()
     return any(r["author"] not in authors or r["day"] not in days for r in fresh)
+
+
+# ---------- the tombstone (doc 03 §6, doc 06 §2) ----------
+
+def tombstone(cur, settings, principal: Principal, mem: dict[str, Any], **details) -> None:
+    """Hard forget: content, embedding and (via the generated column) tsv
+    physically go; a content-free TOMBSTONE event keeps the audit chain
+    intact. `details` names why (a reason, or an erasure's legal basis)."""
+    cur.execute(
+        "UPDATE memories SET status='tombstoned', content='', content_embedding=NULL"
+        " WHERE id=%s",
+        (mem["id"],),
+    )
+    events.append(
+        cur, actor=principal.actor, on_behalf_of=principal.on_behalf_of, action="TOMBSTONE",
+        memory_id=str(mem["id"]), scope_id=mem["scope_id"],
+        details={"from": mem["status"], **details},
+        hash_chain_families=settings.hash_chain_families,
+    )
