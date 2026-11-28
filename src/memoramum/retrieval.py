@@ -39,40 +39,27 @@ _ITERATIVE_SCAN_SINCE = (0, 8, 0)
 _iterative_scan: bool | None = None
 
 
-_SENSITIVITIES = ("public", "internal", "confidential", "restricted")
-
-
 def _candidate_filters(
     *,
     include_staged: bool,
     kinds: list[str] | None,
     subjects: list[str] | None,
-    trust_floor: float,
     as_of: datetime | None,
-    sensitivity_ceiling: str | None,
-    deny_categories: list[str] | None,
+    read_filter: tuple[str, list] | None,
     statuses: list[str] | None = None,
 ) -> tuple[str, list]:
     statuses = statuses or ["active", "invariant"] + (["staged"] if include_staged else [])
-    where = [
-        "m.scope_id = ANY(%s)",
-        "m.trust_score >= %s",
-        # Quarantined lineage is excluded from ALL retrieval pending
-        # review (doc 06 §3) — an exclusion joined at read time, not a
-        # status: the doc 02 status enum stays what it is.
-        "NOT EXISTS (SELECT 1 FROM quarantine_items qi"
-        " WHERE qi.memory_id = m.id AND qi.resolved_at IS NULL)",
-    ]
-    params: list = [None, trust_floor]  # scope chain patched in by caller
-    if sensitivity_ceiling is not None and sensitivity_ceiling != "restricted":
-        # The read-side attribute rules (doc 05 §4.2) filter candidates,
-        # never post-filter an over-fetched set (doc 04 §3).
-        allowed = list(_SENSITIVITIES[: _SENSITIVITIES.index(sensitivity_ceiling) + 1])
-        where.append("m.sensitivity = ANY(%s)")
-        params.append(allowed)
-    if deny_categories:
-        where.append("NOT (m.categories && %s)")
-        params.append(list(deny_categories))
+    where = ["m.scope_id = ANY(%s)"]
+    params: list = [None]  # scope chain patched in by caller
+    if read_filter is not None:
+        # The read policy's gates (doc 05 §4.2), applied as given.
+        where.append(read_filter[0])
+        params += read_filter[1]
+    # Quarantined lineage is excluded from ALL retrieval pending review
+    # (doc 06 §3) — an exclusion joined at read time, not a status: the
+    # doc 02 status enum stays what it is.
+    where.append("NOT EXISTS (SELECT 1 FROM quarantine_items qi"
+                 " WHERE qi.memory_id = m.id AND qi.resolved_at IS NULL)")
     if as_of is None:
         where.append("m.status = ANY(%s)")
         params.append(statuses)
@@ -141,10 +128,7 @@ def invariants(
     cur,
     *,
     scope_chain: list[str],
-    settings: Settings,
-    trust_floor: float | None = None,
-    sensitivity_ceiling: str | None = None,
-    deny_categories: list[str] | None = None,
+    read_filter: tuple[str, list] | None = None,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
     """The pinned tier (doc 03 §1): invariants are *always* included in
@@ -155,11 +139,9 @@ def invariants(
     """
     if not scope_chain:
         return []
-    floor = settings.default_trust_floor if trust_floor is None else trust_floor
     where, params = _candidate_filters(
-        include_staged=False, kinds=None, subjects=None, trust_floor=floor,
-        as_of=None, sensitivity_ceiling=sensitivity_ceiling,
-        deny_categories=deny_categories, statuses=["invariant"],
+        include_staged=False, kinds=None, subjects=None, as_of=None,
+        read_filter=read_filter, statuses=["invariant"],
     )
     rows = cur.execute(
         f"SELECT m.* FROM memories m WHERE {where}"
@@ -179,22 +161,20 @@ def search(
     kinds: list[str] | None = None,
     subjects: list[str] | None = None,
     include_staged: bool = True,
-    trust_floor: float | None = None,
+    read_filter: tuple[str, list] | None = None,
     as_of: datetime | None = None,
-    sensitivity_ceiling: str | None = None,
-    deny_categories: list[str] | None = None,
     weights: dict[str, float] | None = None,
     limit: int = 8,
 ) -> list[dict[str, Any]]:
     """Returns memory rows with a `score` key, best first. Empty when the
-    query admits no candidate — that is an answer, not a failure."""
+    query admits no candidate — that is an answer, not a failure.
+    `read_filter` is the read policy's gate predicate; without one no read
+    gate applies."""
     if not scope_chain:
         return []
-    floor = settings.default_trust_floor if trust_floor is None else trust_floor
     where, params = _candidate_filters(
-        include_staged=include_staged, kinds=kinds, subjects=subjects,
-        trust_floor=floor, as_of=as_of,
-        sensitivity_ceiling=sensitivity_ceiling, deny_categories=deny_categories,
+        include_staged=include_staged, kinds=kinds, subjects=subjects, as_of=as_of,
+        read_filter=read_filter,
     )
     w = {**settings.score_weights, **(weights or {})}
 

@@ -40,10 +40,12 @@ def chain(svc):
 
 
 def _search(svc, chain, query, *, embedding=None, settings=None, **kw):
+    settings = settings or svc.settings
     with svc.pool.connection() as conn:
         return retrieval.search(
             conn.cursor(), scope_chain=chain, query=query, query_embedding=embedding,
-            settings=settings or svc.settings, **kw,
+            settings=settings,
+            read_filter=policy.ReadPolicy().candidate_filter(settings.default_trust_floor), **kw,
         )
 
 

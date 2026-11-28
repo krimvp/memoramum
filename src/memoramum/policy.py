@@ -506,6 +506,23 @@ class ReadPolicy:
     def weight_map(self) -> dict[str, float]:
         return dict(self.weights)
 
+    def candidate_filter(self, default_trust_floor: float) -> tuple[str, list]:
+        """The gates as one SQL predicate over `memories m` with its
+        parameters. Retrieval puts it inside its candidate query, so the
+        gates filter candidates instead of post-filtering an over-fetched
+        set (doc 04 §3), without retrieval knowing which gates there are.
+        `include_staged` is not in it: it narrows the status set retrieval
+        owns, and as-of reads do not apply it."""
+        floor = default_trust_floor if self.trust_floor is None else self.trust_floor
+        where, params = ["m.trust_score >= %s"], [floor]
+        if self.sensitivity_ceiling != "restricted":
+            where.append("m.sensitivity = ANY(%s)")
+            params.append(list(SENSITIVITIES[: sensitivity_rank(self.sensitivity_ceiling) + 1]))
+        if self.deny_categories:
+            where.append("NOT (m.categories && %s)")
+            params.append(list(self.deny_categories))
+        return " AND ".join(where), params
+
 
 def read_policy(layers: list[PolicyLayer]) -> ReadPolicy:
     """Merge the layers' `read:` sections (doc 05 §4.2).
