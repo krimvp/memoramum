@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import erasure, events, lifecycle, observability, pii, policy, retrieval, scopes
+from .policy import PolicyUnavailable  # noqa: F401  (kept importable from here)
 from .config import Settings
 from .embedding import make_embedder
 from .principals import Flow, Principal
