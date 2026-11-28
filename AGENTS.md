@@ -16,14 +16,22 @@ pyproject.toml, Makefile      Python package + dev entry points (venv/db/migrate
                               mcp/consolidate/extract)
 docker-compose.yml            dev Postgres 16 + pgvector (ADR-0004 stack)
 src/memoramum/                reference implementation, P5 (ADR-0007):
-                              migrations/ = the doc 02 DDL verbatim (plus operational tables);
-                              service.py = API core; rest.py / mcp_server.py = the two facades
-                              (ADR-0005); scopes.py, events.py, policy.py, retrieval.py =
-                              docs 01/02/05/04; lifecycle.py = the doc 03 rules (judge,
-                              reinforcement, promotion); pii.py = the doc 06 §4 pipeline;
-                              extraction.py = the doc 07 §1 workers; consolidator.py = the
-                              full doc 07 §2 job set; erasure.py = the doc 06 §2 pipeline;
-                              observability.py = the doc 07 §4 metrics (ADR-0008)
+                              migrations/ = the doc 02 DDL verbatim (plus operational
+                              tables); service.py = API core; rest.py / mcp_server.py = the
+                              two facades (ADR-0005); scopes.py, events.py, policy.py,
+                              retrieval.py = docs 01/02/05/04 (policy.py also owns its
+                              store: the layer stack, document versions, break-glass, the
+                              fixed write/promotion/forget/confirmer gates, the read gates
+                              as one candidate filter retrieval applies as given, and what a
+                              TTL expiry does to a stored memory); lifecycle.py = the doc 03
+                              rules (entry status, judge, reinforcement, promotion, decay) and
+                              every lifecycle transition, each writing its row and its event
+                              together (incl. the tombstone every hard forget shares);
+                              pii.py = the doc 06 §4 pipeline; extraction.py = the doc 07 §1
+                              workers; consolidator.py = the full doc 07 §2 job set (it
+                              reaches the write pipeline only through its `WritePipeline`
+                              port); erasure.py = the doc 06 §2 pipeline; observability.py =
+                              the doc 07 §4 metrics (ADR-0008)
 tests/                        integration tests against real Postgres, incl. the P1–P5 exit
                               criteria of doc 07 §6 (test_worked_scenario.py = the full
                               6-step scenario across Slack + GitLab; test_module_scenario.py

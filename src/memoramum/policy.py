@@ -10,6 +10,14 @@ lands), the promotion gates of doc 05 §3, the read-side attribute rules
 of doc 05 §4.2 (sensitivity ceilings, trust floors, category deny-lists),
 per-category retention overrides, and simulation support (doc 05 §5).
 
+It also owns its store and the fixed gates around the layers: loading
+the layer stack from `policies` (failing writes closed when that read
+fails, doc 07 §5), storing new document versions, the break-glass flag
+in `agent_freezes`, the enrollment and PII-block overrides of a write
+verdict, how a promotion's gate and write verdict combine, the
+memory_forget gate, and who may answer an `ask`. The API core enacts
+the verdicts and writes the events.
+
 The org layer falls back to a built-in baseline when no org policy
 document is stored: secrets denied at the floor, and every origin kind
 carrying its doc 03 §2 entry semantics — `explicit_user_ask` allowed,
@@ -20,8 +28,13 @@ allowed (the write path computes the weakest-input entry tier),
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+
+import psycopg
+
+from . import scopes
 
 VERDICTS = ("allow", "stage", "ask", "deny")
 _STRICTNESS = {"deny": 3, "ask": 2, "stage": 1, "allow": 0}
@@ -493,6 +506,29 @@ class ReadPolicy:
     def weight_map(self) -> dict[str, float]:
         return dict(self.weights)
 
+    def candidate_filter(self, default_trust_floor: float) -> tuple[str, list]:
+        """The gates as one SQL predicate over `memories m` with its
+        parameters. Retrieval puts it inside its candidate query, so the
+        gates filter candidates instead of post-filtering an over-fetched
+        set (doc 04 §3), without retrieval knowing which gates there are.
+        `include_staged` is not in it: it narrows the status set retrieval
+        owns, and as-of reads do not apply it."""
+        floor = default_trust_floor if self.trust_floor is None else self.trust_floor
+        where, params = ["m.trust_score >= %s"], [floor]
+        if self.sensitivity_ceiling != "restricted":
+            where.append("m.sensitivity = ANY(%s)")
+            params.append(list(SENSITIVITIES[: sensitivity_rank(self.sensitivity_ceiling) + 1]))
+        if self.deny_categories:
+            where.append("NOT (m.categories && %s)")
+            params.append(list(self.deny_categories))
+        return " AND ".join(where), params
+
+
+# Contradiction neighbors are judged whatever their trust, so that path
+# reads with a zero floor and no other gate. Named so no caller reaches
+# an ungated read by omission.
+CONTRADICTION_NEIGHBORS = ReadPolicy(trust_floor=0.0).candidate_filter(0.0)
+
 
 def read_policy(layers: list[PolicyLayer]) -> ReadPolicy:
     """Merge the layers' `read:` sections (doc 05 §4.2).
@@ -553,3 +589,310 @@ def retention_override(layers: list[PolicyLayer], categories: list[str]) -> dict
             if override.get("expiry_mode") == "tombstone":
                 mode = "tombstone"
     return {"ttl_days": ttl, "expiry_mode": mode} if matched else None
+
+
+def expiry_mode(cur, *, org_scope_id: str, memory: dict) -> str:
+    """What reaching `expires_at` does to a stored memory (doc 03 §5):
+    'tombstone' where a retention override on its categories demands hard
+    deletion, else 'archive'. Judged under the layers of the agent that
+    wrote it, on its scope's surface. `memory` carries the row plus its
+    `responsible_agent` and `surface`."""
+    layers = load_layers(
+        cur, org_scope_id=org_scope_id,
+        agent=memory["responsible_agent"] or "system:consolidator",
+        surface=memory["surface"], subjects=memory["subject_ids"],
+    )
+    override = retention_override(layers, list(memory["categories"]))
+    return "tombstone" if override and override["expiry_mode"] == "tombstone" else "archive"
+
+
+# ---------- the policy store (doc 05 §5, doc 07 §5) ----------
+#
+# The engine reads its own tables: `policies` (versioned documents) and
+# `agent_freezes` (break-glass). The API core writes the events around
+# them; no other module touches these tables.
+
+class PolicyUnavailable(Exception):
+    """Doc 07 §5: the policy engine is unreachable. Writes fail closed —
+    the caller queues and retries; nothing is stored without a verdict."""
+
+
+def load_layers(
+    cur, *, org_scope_id: str, agent: str, surface: str | None,
+    subjects: list[str] | tuple = (), override: tuple | None = None,
+) -> list[PolicyLayer]:
+    """The layer stack for one evaluation: org → surface → agent →
+    user-preference (one per user subject — users tighten what is
+    learned *about them*, doc 05 §2). Latest stored version wins;
+    the org layer falls back to the built-in baseline. `override`
+    swaps one (layer, applies_to) slot for simulation mode."""
+    specs = [("org", org_scope_id)]
+    if surface:
+        specs.append(("surface", f"surface:{surface}"))
+    specs.append(("agent", agent))
+    for s in subjects or ():
+        if s.startswith("user:"):
+            specs.append(("user_pref", s))
+    layers: list[PolicyLayer] = []
+    for layer_name, applies_to in specs:
+        if override and (layer_name, applies_to) == override[:2]:
+            layers.append(override[2])
+            continue
+        row = cur.execute(
+            "SELECT document, version FROM policies WHERE layer=%s AND applies_to=%s"
+            " ORDER BY version DESC LIMIT 1",
+            (layer_name, applies_to),
+        ).fetchone()
+        if row is not None:
+            layers.append(layer_from_document(row["document"], row["version"]))
+        elif layer_name == "org":
+            layers.append(BUILTIN_ORG_LAYER)
+        elif layer_name == "surface" and applies_to == "surface:ide":
+            # The dev-time agent surface ships a built-in default when no
+            # surface policy is stored (ADR-0012/0013), like the org layer.
+            layers.append(BUILTIN_IDE_SURFACE_LAYER)
+    return layers
+
+
+def load_layers_for_write(cur, **kw) -> list[PolicyLayer]:
+    """Doc 07 §5: policy engine unreachable → fail closed for writes.
+    No layer stack, no verdict, nothing stored."""
+    try:
+        return load_layers(cur, **kw)
+    except psycopg.Error as e:
+        raise PolicyUnavailable(
+            f"policy layers unreadable ({e}); write refused — queue and retry (doc 07 §5)"
+        ) from e
+
+
+def load_read_policy(cur, *, org_scope_id: str, agent: str,
+                     surface: str | None) -> tuple[ReadPolicy, bool]:
+    """The merged read-side rules for this agent/surface, and whether the
+    engine was unreachable — then the built-in org baseline stands in and
+    the caller fails closed beyond the agent's own scope (doc 07 §5)."""
+    try:
+        return read_policy(load_layers(cur, org_scope_id=org_scope_id, agent=agent,
+                                       surface=surface)), False
+    except psycopg.Error:
+        return read_policy([BUILTIN_ORG_LAYER]), True
+
+
+def store_document(cur, parsed: dict, *, created_by: str) -> dict:
+    """Store `parsed` as the next version of its (layer, applies_to) slot.
+    Returns the new version, the previous one, and the strategy-level diff
+    the POLICY_CHANGE event carries."""
+    prev = cur.execute(
+        "SELECT version, document FROM policies WHERE layer=%s AND applies_to=%s"
+        " ORDER BY version DESC LIMIT 1",
+        (parsed["layer"], parsed["applies_to"]),
+    ).fetchone()
+    version = (prev["version"] + 1) if prev else 1
+    cur.execute(
+        "INSERT INTO policies (name, layer, applies_to, version, document, created_by)"
+        " VALUES (%s,%s,%s,%s,%s,%s)",
+        (parsed["policy"], parsed["layer"], parsed["applies_to"], version,
+         json.dumps(parsed), created_by),
+    )
+    old_names = {s["name"] for s in (prev["document"]["learning"]["strategies"] if prev else [])}
+    new_names = {s["name"] for s in parsed["learning"]["strategies"]}
+    return {"version": version, "previous_version": prev["version"] if prev else None,
+            "diff": {"strategies_added": sorted(new_names - old_names),
+                     "strategies_removed": sorted(old_names - new_names)}}
+
+
+def active_documents(cur) -> list[dict]:
+    """The latest version of every stored policy document."""
+    return cur.execute(
+        "SELECT DISTINCT ON (layer, applies_to) name, layer, applies_to, version,"
+        " document, created_by, created_at FROM policies"
+        " ORDER BY layer, applies_to, version DESC",
+    ).fetchall()
+
+
+def simulate(cur, parsed: dict, *, org_scope_id: str, days: int) -> dict:
+    """Simulation mode (doc 05 §5): evaluate a proposed policy against
+    the last N days of POLICY_DECISION events and report what would
+    change. Write decisions only — promotion gates and enrollment/PII
+    denials are replayed as-is."""
+    proposed = layer_from_document(parsed, "proposed")
+    override = (parsed["layer"], parsed["applies_to"], proposed)
+    rows = cur.execute(
+        "SELECT event_id, at, actor, details FROM memory_events"
+        " WHERE action='POLICY_DECISION' AND at >= now() - make_interval(days => %s)"
+        " AND details ? 'origin_kind' AND NOT (details ? 'promotion')"
+        " ORDER BY at",
+        (days,),
+    ).fetchall()
+    evaluated, changed = 0, []
+    for r in rows:
+        d = r["details"]
+        rule = d.get("rule_id", "")
+        if rule.startswith(("access/", "pii/")):
+            continue  # not a learning-policy outcome
+        evaluated += 1
+        layers = load_layers(cur, org_scope_id=org_scope_id, agent=r["actor"],
+                             surface=d.get("surface"), subjects=d.get("subjects") or [],
+                             override=override)
+        new = evaluate(layers, Candidate(
+            kind=d["kind"], categories=tuple(d.get("categories") or ()),
+            origin_kind=d["origin_kind"],
+            subjects=tuple(d.get("subjects") or ()),
+            participants=tuple(d.get("participants") or ()),
+            surface=d.get("surface"),
+        ))
+        if new.decision != d.get("verdict"):
+            changed.append({"event_id": str(r["event_id"]), "at": r["at"].isoformat(),
+                            "actor": r["actor"], "old": d.get("verdict"),
+                            "new": new.decision, "old_rule": rule,
+                            "new_rule": new.rule_id})
+    summary: dict[str, int] = {}
+    for c in changed:
+        key = f"{c['old']}->{c['new']}"
+        summary[key] = summary.get(key, 0) + 1
+    return {"policy": parsed["policy"], "layer": parsed["layer"],
+            "applies_to": parsed["applies_to"], "window_days": days,
+            "evaluated": evaluated, "changed": changed, "summary": summary}
+
+
+def frozen(cur, actor: str) -> bool:
+    """Break-glass (doc 05 §5): is this agent write-frozen?"""
+    return cur.execute(
+        "SELECT 1 FROM agent_freezes WHERE agent=%s AND released_at IS NULL LIMIT 1",
+        (actor,),
+    ).fetchone() is not None
+
+
+def set_freeze(cur, agent: str, *, frozen_: bool, by: str, reason: str) -> None:
+    if frozen_ and not frozen(cur, agent):
+        cur.execute(
+            "INSERT INTO agent_freezes (agent, frozen_by, reason) VALUES (%s,%s,%s)",
+            (agent, by, reason),
+        )
+    elif not frozen_:
+        cur.execute(
+            "UPDATE agent_freezes SET released_at=now(), released_by=%s"
+            " WHERE agent=%s AND released_at IS NULL",
+            (by, agent),
+        )
+
+
+# ---------- the fixed gates around the layers (doc 04 §1, doc 05 §3, §5) ----------
+
+def gate_write(verdict: Verdict, *, actor: str, target_scope: str, frozen_: bool,
+               writable: bool, pii_block_reason: str | None) -> Verdict:
+    """The layers' verdict, then the gates no document can loosen:
+    break-glass (a frozen agent writes nothing), enrollment on the routed
+    target (an agent not enrolled as writer never gets an 'allow', and this
+    one replaces even a layer deny), and the PII pipeline's block."""
+    if verdict.decision != "deny" and frozen_:
+        verdict = Verdict("deny", "org/break-glass",
+                          f"{actor} is write-frozen (break-glass, doc 05 §5)",
+                          verdict.layer_verdicts)
+    if not writable:
+        verdict = Verdict("deny", "access/enrollment",
+                          f"{actor} is not enrolled as a writer in {target_scope}",
+                          verdict.layer_verdicts)
+    if pii_block_reason is not None and verdict.decision != "deny":
+        verdict = Verdict("deny", "pii/block", pii_block_reason, verdict.layer_verdicts)
+    return verdict
+
+
+def crossing(cur, source: dict, target: dict) -> str:
+    """Classify a promotion for the doc 05 §3 gate table."""
+    if target["family"] == "subject":
+        return "subject"
+    if target["family"] == "module":
+        return "module"  # mr / dev-session → module (ADR-0011)
+    if source["family"] == "module" and any(
+        s["id"] == target["id"] for s in scopes.ancestors(cur, source["id"])
+    ):
+        return "module_project"  # module → its ancestor project (ADR-0011)
+    if any(s["id"] == source["id"] for s in scopes.ancestors(cur, target["id"])):
+        return "narrowing"  # broader → narrower: the target sits under the source
+    return "shared"
+
+
+def promotion_verdict(gate: PromotionGate, write_verdict: Verdict, *, actor: str,
+                      target_scope: str, writable: bool,
+                      frozen_: bool) -> tuple[str, str, str]:
+    """A promotion is the stricter of the doc 05 §3 gate and the
+    write-into-destination verdict. A 'stage' there means the content is
+    learnable at the target; promotion never re-stages, so it maps to
+    allow. Then enrollment on the target (the one tool where the agent
+    names a scope, doc 04 §1) and break-glass. Returns (decision, rule_id,
+    reason)."""
+    write_decision = {"stage": "allow"}.get(write_verdict.decision, write_verdict.decision)
+    if stricter(gate.decision, write_decision) == gate.decision:
+        decision, rule_id, reason = gate.decision, gate.rule_id, gate.reason
+    else:
+        decision, rule_id, reason = write_decision, write_verdict.rule_id, write_verdict.reason
+    if not writable:
+        decision, rule_id = "deny", "access/enrollment"
+        reason = f"{actor} is not enrolled as a writer in {target_scope}"
+    if decision != "deny" and frozen_:
+        decision, rule_id = "deny", "org/break-glass"
+        reason = f"{actor} is write-frozen (break-glass, doc 05 §5)"
+    return decision, rule_id, reason
+
+
+def forget_verdict(*, actor: str, agent_frozen: bool, user: str | None,
+                   invariant_unprivileged: bool, own_scope: bool,
+                   authored_staged: bool) -> tuple[str, str, str]:
+    """The memory_forget gate (doc 04 §1, doc 03 §6 path 1): an agent alone
+    may forget only in its own `agent:*` scope, or what it authored that is
+    still staged; a user forget is allowed except on an invariant without
+    audit privilege; anything else asks a scope member. A frozen agent
+    forgets nothing. Returns (decision, rule_id, reason); the caller has
+    already refused a user who may not forget the memory at all."""
+    if agent_frozen:
+        return "deny", "org/break-glass", f"{actor} is write-frozen (break-glass, doc 05 §5)"
+    if user is not None:
+        if invariant_unprivileged:
+            return ("ask", "forget/invariant",
+                    "invariants change only by explicit privileged action (doc 03 §1)")
+        return "allow", "forget/user", "user forget (doc 03 §6 path 1)"
+    if own_scope or authored_staged:
+        return ("allow", "forget/own-authority",
+                "the agent's own notebook" if own_scope
+                else "authored by the agent and still staged (doc 04 §1)")
+    return ("ask", "forget/ask-default",
+            "forgetting beyond the caller's own authority asks a scope member (doc 04 §1)")
+
+
+def confirmer_refusal(cur, human: str, pending: dict) -> str | None:
+    """Who may answer an `ask` (doc 05 §3): the user it was relayed to
+    (writes), any member of the source scope (shared-scope promotions),
+    the module owner or maintainer (ADR-0011), or the subject
+    (subject-scope promotions). None when `human` may; else the reason."""
+    kind = pending["confirmer"]
+    if kind == "flow_user":
+        expected = pending["on_behalf_of"]
+        if expected is None:
+            kind = "scope_member"  # agent-only flow: a scope member decides
+        elif human == expected:
+            return None
+        else:
+            return f"the ask was relayed to {expected}; {human} may not answer it"
+    if kind == "scope_member":
+        scope = pending["source_scope_id"] or pending["target_scope_id"]
+        if scopes.user_can_see(cur, human, scope):
+            return None
+        return f"confirmers are members of {scope} (doc 05 §3); {human} is not"
+    if kind in ("module_owner", "maintainer"):
+        # mr → module asks the module_owner tuple on the module scope;
+        # module → project asks the maintainer tuple on the project scope
+        # (ADR-0011). Both are the target scope of the pending promotion.
+        target = pending["target_scope_id"]
+        if scopes._has_relation(cur, [target], kind, human):
+            return None
+        return f"only a {kind} of {target} confirms this crossing (ADR-0011); {human} is not"
+    # subject: dana confirms what is recorded about dana in shared view.
+    target = pending["target_scope_id"]
+    owner = cur.execute(
+        "SELECT principal FROM scope_relations WHERE scope_id=%s AND relation='owner'",
+        (target,),
+    ).fetchall()
+    owners = {r["principal"] for r in owner} or {target.removeprefix("subject:").replace("/", ":", 1)}
+    if human not in owners:
+        return f"only the subject confirms crossings into {target} (doc 05 §3)"
+    return None

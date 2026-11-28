@@ -6,6 +6,7 @@ focused read that matches nothing must come back empty rather than ranked,
 and the pinned tier must survive that emptiness (doc 03 §1).
 """
 
+import inspect
 from dataclasses import replace
 
 from conftest import DEPLOYS_FLOW, SAGE_FOR_DANA
@@ -40,11 +41,23 @@ def chain(svc):
 
 
 def _search(svc, chain, query, *, embedding=None, settings=None, **kw):
+    settings = settings or svc.settings
     with svc.pool.connection() as conn:
         return retrieval.search(
             conn.cursor(), scope_chain=chain, query=query, query_embedding=embedding,
-            settings=settings or svc.settings, **kw,
+            settings=settings,
+            read_filter=policy.ReadPolicy().candidate_filter(settings.default_trust_floor), **kw,
         )
+
+
+# ---------- doc 05 §1: default-deny ----------
+
+@pytest.mark.parametrize("fn", [retrieval.search, retrieval.invariants])
+def test_retrieval_cannot_be_called_without_choosing_a_read_gate(fn):
+    """A search that leaves the gate out would skip the trust floor and
+    sensitivity ceiling, so the gate has no default and cannot be None."""
+    param = inspect.signature(fn).parameters["read_filter"]
+    assert param.default is inspect.Parameter.empty
 
 
 # ---------- ADR-0016: absolute admission ----------

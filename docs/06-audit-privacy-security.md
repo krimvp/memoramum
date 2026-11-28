@@ -52,7 +52,7 @@ Soft delete is not erasure — tombstone-flagged vectors in HNSW indexes remain 
 
 1. **Enumerate**: `subject_ids` lookup ∪ reverse `memory_derivations` walk from the subject's episodes → the full derived closure (including `consolidated` memories that mixed this subject in).
 2. **Split consolidated derivatives**: a consolidated memory mentioning several subjects is *re-generated* from its remaining sources rather than deleted wholesale.
-3. **Hard-delete content**: `memories.content`, `content_embedding`, `content_tsv`, episode verbatim copies — physically, with vector-index hygiene (re-index/vacuum, not flag-and-hope).
+3. **Hard-delete content**: `memories.content`, `content_embedding`, `content_tsv`, episode verbatim copies — physically, with vector-index hygiene (re-index/vacuum, not flag-and-hope). The subject's tokens (§4) are retired in place: the surface form leaves every scope, so detokenization dies, and each token row stays, keeping its own token taken.
 4. **Tombstone**: `status='tombstoned'`; a content-free `TOMBSTONE` event (memory id, timestamp, legal basis, actor) preserves the audit chain.
 5. **Verify & attest**: post-erasure scan (id-based + embedding-neighborhood spot check) and a signed attestation record.
 
@@ -96,6 +96,7 @@ candidate text
 ```
 
 - **Tokenize over redact** where memory quality matters: stable pseudonyms keep the fact useful ("<PERSON_7> approves deploys") and reversible for privileged views; combined with crypto-shredding, detokenization dies with the key.
+- **A token is issued once.** A pseudonym is never reissued or reused, including after erasure: erasure retires the subject's token rows rather than deleting them, so no later person is ever given `<PERSON_7>` ([§2.2](#22-the-erasure-pipeline-post-v1erasure-requests)).
 - Sensitivity and categories assigned here are the attributes the access policy enforces ceilings against ([doc 05 §4](05-policy.md)) — classification is *load-bearing*, so misclassification handling matters: classifier versions are recorded in provenance `activity`, and a reclassification sweep is a standard consolidator job after a classifier upgrade.
 - Scope promotion re-runs this pipeline against the destination scope ([doc 03 §4](03-lifecycle.md)) — tokenization requirements differ between `#deploys` and workspace-wide.
 

@@ -13,11 +13,12 @@ Steps, mapped to doc 06 §2.2:
    `consolidated` memories that mixed this subject in).
 2. **Split consolidated derivatives** — a consolidated memory with
    surviving inputs is re-generated from them (the same deterministic
-   consolidation rule that produced it: `_consolidated_insert`) rather
+   consolidation rule that produced it: `consolidated_insert`) rather
    than deleted wholesale.
 3. **Hard-delete content** — `memories.content`, `content_embedding`
    (the generated tsv follows), episode verbatim copies, and the
-   subject's `pii_tokens` rows (detokenization dies with them).
+   subject's surface form in `pii_tokens` (`pii.forget_person`:
+   detokenization dies, the retired pseudonym is never reissued).
 4. **Tombstone** — `status='tombstoned'` plus a content-free TOMBSTONE
    event carrying the legal basis and request id.
 5. **Verify & attest** — id-based post-erasure scan and an HMAC-signed
@@ -34,6 +35,8 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
+
+from . import lifecycle, pii
 
 
 def derived_closure(cur, seed_memory_ids: set[str]) -> set[str]:
@@ -96,7 +99,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         if not survivors or row["status"] not in ("staged", "active", "invariant"):
             continue
         winner = max(survivors, key=lambda m: (m["strength"], m["recorded_at"], str(m["id"])))
-        successor_id = svc._consolidated_insert(
+        successor_id = svc.consolidated_insert(
             cur, principal, survivors, scope_id=row["scope_id"],
             content=winner["content"], kind=row["kind"], job="erasure-regenerate",
             justification=f"re-generated from remaining sources after erasure of {subject}"
@@ -107,26 +110,14 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
 
     # 3 + 4. Hard-delete content and tombstone, with the content-free marker.
     for row in rows:
-        cur.execute(
-            "UPDATE memories SET status='tombstoned', content='', content_embedding=NULL"
-            " WHERE id=%s",
-            (row["id"],),
-        )
-        svc._event(
-            cur, principal, "TOMBSTONE", memory_id=str(row["id"]), scope_id=row["scope_id"],
-            details={"from": row["status"], "legal_basis": legal_basis,
-                     "erasure_request": request_id},
-        )
+        lifecycle.tombstone(cur, svc.settings, principal, row,
+                            legal_basis=legal_basis, erasure_request=request_id)
     episodes_scrubbed = cur.execute(
         "UPDATE episodes SET content=NULL WHERE author=%s AND content IS NOT NULL"
         " RETURNING id",
         (subject,),
     ).fetchall()
-    bare = subject.partition(":")[2]
-    tokens_dropped = cur.execute(
-        "DELETE FROM pii_tokens WHERE entity_kind='person' AND value=%s RETURNING token",
-        (bare,),
-    ).fetchall()
+    tokens_dropped = pii.forget_person(cur, subject)
 
     # 5. Verify & attest.
     checks = {
@@ -152,7 +143,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         "legal_basis": legal_basis,
         "memories_tombstoned": sorted(closure),
         "episodes_scrubbed": len(episodes_scrubbed),
-        "pii_tokens_dropped": len(tokens_dropped),
+        "pii_tokens_dropped": tokens_dropped,
         "regenerated": regenerated,
         "checks": checks,
         "verified": all(v == 0 for v in checks.values()),

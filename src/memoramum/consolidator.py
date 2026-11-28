@@ -32,13 +32,14 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Protocol
+from typing import Any, Protocol
 
-from . import lifecycle, policy, retrieval
+from . import events, lifecycle, policy
+from .config import Settings
+from .pii import Analyzer
 from .principals import Flow, Principal
-from .service import MemoryService
 
-CONSOLIDATOR = Principal("system:consolidator")
+CONSOLIDATOR = lifecycle.CONSOLIDATOR
 
 # Staged content that reads like an instruction to the agent is the
 # poisoning shape worth flagging (doc 06 §3: "unusually directive").
@@ -123,10 +124,37 @@ _NOT_QUARANTINED = (
 )
 
 
+class WritePipeline(Protocol):
+    """What the consolidator takes from the write pipeline (MemoryService
+    satisfies it): the store, the shared judge and classifier, and the two
+    ways its output is written. Reflection candidates go through `remember`
+    like any agent's; a dedupe merge's successor goes through
+    `consolidated_insert` (doc 07 §2)."""
+
+    pool: Any
+    settings: Settings
+    judge: lifecycle.Judge
+    analyzer: Analyzer
+
+    def remember(self, principal: Principal, flow: Flow, **candidate) -> dict: ...
+
+    def consolidated_insert(self, cur, principal: Principal, inputs: list[dict],
+                            **successor) -> str: ...
+
+
+def _note(cur, settings: Settings, action: str, row: dict, details: dict) -> None:
+    """An event that changes no state: a proposal, a review flag, a quarantine."""
+    events.append(
+        cur, actor=CONSOLIDATOR.actor, on_behalf_of=CONSOLIDATOR.on_behalf_of, action=action,
+        memory_id=str(row["id"]), scope_id=row["scope_id"], details=details,
+        hash_chain_families=settings.hash_chain_families,
+    )
+
+
 class Consolidator:
-    def __init__(self, service: MemoryService):
-        self.svc = service
-        self.settings = service.settings
+    def __init__(self, pipeline: WritePipeline):
+        self.pipeline = pipeline
+        self.settings = pipeline.settings
         self.reflector = make_reflector(
             self.settings.reflector, self.settings.reflection_min_cluster
         )
@@ -163,7 +191,7 @@ class Consolidator:
         queue-driven from write-time holds within a single scope chain — no
         job compares across sibling scopes."""
         merged: list[dict] = []
-        with self.svc.pool.connection() as conn:
+        with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
             scope_ids = [r["scope_id"] for r in cur.execute(
                 "SELECT m.scope_id FROM memories m"
@@ -185,7 +213,7 @@ class Consolidator:
                     for b in rows[i + 1:]:
                         if str(b["id"]) in taken:
                             continue
-                        if self.svc.judge.judge(b["content"], a["content"]) == "duplicate":
+                        if self.pipeline.judge.judge(b["content"], a["content"]) == "duplicate":
                             group.append(b)
                             taken.add(str(b["id"]))
                     if len(group) < 2:
@@ -193,22 +221,15 @@ class Consolidator:
                     winner = max(group, key=lambda m: (
                         m["status"] == "active", m["trust_score"], -m["recorded_at"].timestamp()
                     ))
-                    successor = self.svc._consolidated_insert(
+                    successor = self.pipeline.consolidated_insert(
                         cur, CONSOLIDATOR, group, scope_id=scope_id,
                         content=winner["content"], kind=winner["kind"], job="dedupe",
                         justification=f"merged {len(group)} duplicates in {scope_id}"
                                       " (doc 07 §2 dedupe/merge)",
                     )
                     for m in group:
-                        cur.execute(
-                            "UPDATE memories SET status='deprecated', superseded_by=%s"
-                            " WHERE id=%s",
-                            (successor, m["id"]),
-                        )
-                        self.svc._event(
-                            cur, CONSOLIDATOR, "DEPRECATE", memory_id=str(m["id"]),
-                            scope_id=scope_id, details={"merged_into": successor},
-                        )
+                        lifecycle.deprecate(cur, self.settings, CONSOLIDATOR, m,
+                                            successor_id=successor)
                     merged.append({"scope_id": scope_id, "successor": successor,
                                    "merged": [str(m["id"]) for m in group]})
         return merged
@@ -222,7 +243,7 @@ class Consolidator:
         (the builtin org layer), and re-runs deduplicate against the
         previous night's output."""
         proposals: list[dict] = []
-        with self.svc.pool.connection() as conn:
+        with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
             scope_rows = cur.execute(
                 "SELECT m.scope_id, s.surface FROM memories m JOIN scopes s ON s.id = m.scope_id"
@@ -244,7 +265,7 @@ class Consolidator:
             flow = Flow(surface=sr["surface"], container=sr["scope_id"],
                         session_id=f"reflection:{sr['scope_id']}")
             for cand in candidates:
-                verdict = self.svc.remember(
+                verdict = self.pipeline.remember(
                     CONSOLIDATOR, flow, content=cand.content, kind=cand.kind,
                     origin_kind="consolidated", subjects=list(cand.subjects),
                     categories=list(cand.categories), justification=cand.justification,
@@ -261,11 +282,11 @@ class Consolidator:
         """Apply the reinforcement rules; staged→active transitions batch
         here (plus the write-path micro-runs)."""
         promoted: list[str] = []
-        with self.svc.pool.connection() as conn:
+        with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
             for row in cur.execute("SELECT * FROM memories WHERE status='staged'").fetchall():
                 if lifecycle.promotion_due(cur, row, self.settings, now):
-                    self.svc._promote(cur, CONSOLIDATOR, row)
+                    lifecycle.promote(cur, self.settings, CONSOLIDATOR, row)
                     promoted.append(str(row["id"]))
         return promoted
 
@@ -274,7 +295,7 @@ class Consolidator:
     def review_contradictions(self, now: datetime) -> dict:
         """Work the held-contradiction queue timers: escalate to human
         review after 7 days, archive the challenger after 30 (doc 03 §5)."""
-        with self.svc.pool.connection() as conn:
+        with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
             escalated = [
                 str(r["id"]) for r in cur.execute(
@@ -293,7 +314,8 @@ class Consolidator:
             ).fetchall()
             for row in stale:
                 if row["status"] == "staged":
-                    self.svc._archive(cur, CONSOLIDATOR, row, "held contradiction unresolved")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                      "held contradiction unresolved")
                 cur.execute(
                     "UPDATE contradiction_queue SET resolved_at=%s, resolution='archived'"
                     " WHERE id=%s",
@@ -306,7 +328,7 @@ class Consolidator:
 
     def sweep(self, now: datetime) -> dict:
         out: dict = {}
-        with self.svc.pool.connection() as conn:
+        with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
 
             # Staged, never retrieved, no reinforcement → archive after 30 days.
@@ -318,14 +340,15 @@ class Consolidator:
                 (now - timedelta(days=self.settings.staged_idle_archive_days),),
             ).fetchall()
             for row in idle:
-                self.svc._archive(cur, CONSOLIDATOR, row, "staged and never used")
+                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                  "staged and never used")
             out["staged_idle"] = [str(r["id"]) for r in idle]
 
             # Active, R below threshold → PROPOSE-style event first (so the
             # candidacy is visible), archive on a later run past the grace.
             flagged, archived = [], []
             for row in cur.execute("SELECT * FROM memories WHERE status='active'").fetchall():
-                if retrieval.retention(row, self.settings, now) >= self.settings.decay_archive_threshold:
+                if lifecycle.retention(row, self.settings, now) >= self.settings.decay_archive_threshold:
                     continue
                 proposal = cur.execute(
                     "SELECT at FROM memory_events WHERE memory_id=%s AND action='PROPOSE'"
@@ -333,15 +356,13 @@ class Consolidator:
                     (row["id"],),
                 ).fetchone()
                 if proposal is None:
-                    self.svc._event(
-                        cur, CONSOLIDATOR, "PROPOSE", memory_id=str(row["id"]),
-                        scope_id=row["scope_id"],
-                        details={"proposal": "archive", "reason": "decayed",
-                                 "retention": retrieval.retention(row, self.settings, now)},
-                    )
+                    _note(cur, self.settings, "PROPOSE", row,
+                          {"proposal": "archive", "reason": "decayed",
+                           "retention": lifecycle.retention(row, self.settings, now)})
                     flagged.append(str(row["id"]))
                 elif now - proposal["at"] >= timedelta(days=self.settings.decay_archive_grace_days):
-                    self.svc._archive(cur, CONSOLIDATOR, row, "decayed (R below threshold)")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                      "decayed (R below threshold)")
                     archived.append(str(row["id"]))
             out["decay_flagged"], out["decay_archived"] = flagged, archived
 
@@ -358,16 +379,15 @@ class Consolidator:
             ).fetchall()
             out["ttl"], out["ttl_tombstoned"] = [], []
             for row in expired:
-                layers = self.svc._layers(
-                    cur, agent=row["responsible_agent"] or "system:consolidator",
-                    surface=row["surface"], subjects=row["subject_ids"],
-                )
-                override = policy.retention_override(layers, list(row["categories"]))
-                if override and override["expiry_mode"] == "tombstone":
-                    self.svc._tombstone(cur, CONSOLIDATOR, row, "expires_at reached")
+                mode = policy.expiry_mode(cur, org_scope_id=self.settings.org_scope_id,
+                                          memory=row)
+                if mode == "tombstone":
+                    lifecycle.tombstone(cur, self.settings, CONSOLIDATOR, row,
+                                        reason="expires_at reached")
                     out["ttl_tombstoned"].append(str(row["id"]))
                 else:
-                    self.svc._archive(cur, CONSOLIDATOR, row, "expires_at reached")
+                    lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                      "expires_at reached")
                     out["ttl"].append(str(row["id"]))
 
             # Deprecated older than the history-retention window → archive.
@@ -379,7 +399,8 @@ class Consolidator:
                 (now - timedelta(days=self.settings.history_retention_days),),
             ).fetchall()
             for row in stale:
-                self.svc._archive(cur, CONSOLIDATOR, row, "history retention window passed")
+                lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
+                                  "history retention window passed")
             out["history_retention"] = [str(r["id"]) for r in stale]
         return out
 
@@ -387,7 +408,7 @@ class Consolidator:
 
     def hygiene(self, now: datetime) -> dict:
         out: dict = {"reclassified": [], "quarantined": [], "flagged": [], "ghosts_repaired": []}
-        with self.svc.pool.connection() as conn:
+        with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
 
             # Reclassification after a classifier upgrade (doc 06 §4):
@@ -400,18 +421,18 @@ class Consolidator:
                 " WHERE m.status IN ('staged','active','invariant')"
                 " AND p.activity ? 'classifier'"
                 " AND p.activity->>'classifier' IS DISTINCT FROM %s",
-                (self.svc.analyzer.version,),
+                (self.pipeline.analyzer.version,),
             ).fetchall()
             quarantine_req = None
             for row in stale:
-                entities = self.svc.analyzer.analyze(row["content"])
+                entities = self.pipeline.analyzer.analyze(row["content"])
                 blockers = [e.kind for e in entities if e.kind in ("credential", "gov_id")]
                 if blockers:
                     if quarantine_req is None:
                         quarantine_req = str(cur.execute(
                             "INSERT INTO quarantine_requests (predicate, requested_by, note)"
                             " VALUES (%s,%s,%s) RETURNING id",
-                            (json.dumps({"reclassification": self.svc.analyzer.version}),
+                            (json.dumps({"reclassification": self.pipeline.analyzer.version}),
                              CONSOLIDATOR.actor, "reclassification sweep found blockers"),
                         ).fetchone()["id"])
                     cur.execute(
@@ -419,16 +440,13 @@ class Consolidator:
                         " VALUES (%s,%s) ON CONFLICT DO NOTHING",
                         (quarantine_req, row["id"]),
                     )
-                    self.svc._event(
-                        cur, CONSOLIDATOR, "QUARANTINE", memory_id=str(row["id"]),
-                        scope_id=row["scope_id"],
-                        details={"request_id": quarantine_req,
-                                 "reason": f"reclassification found {sorted(set(blockers))}"},
-                    )
+                    _note(cur, self.settings, "QUARANTINE", row,
+                          {"request_id": quarantine_req,
+                           "reason": f"reclassification found {sorted(set(blockers))}"})
                     out["quarantined"].append(str(row["id"]))
                 cur.execute(
                     "UPDATE memory_provenance SET activity = activity || %s WHERE memory_id=%s",
-                    (json.dumps({"classifier": self.svc.analyzer.version,
+                    (json.dumps({"classifier": self.pipeline.analyzer.version,
                                  "reclassified_from": row["activity"].get("classifier")}),
                      row["id"]),
                 )
@@ -444,11 +462,7 @@ class Consolidator:
                 ).fetchone()
                 if already:
                     return
-                self.svc._event(
-                    cur, CONSOLIDATOR, "PROPOSE", memory_id=str(row["id"]),
-                    scope_id=row["scope_id"],
-                    details={"proposal": "review", "reason": reason},
-                )
+                _note(cur, self.settings, "PROPOSE", row, {"proposal": "review", "reason": reason})
                 out["flagged"].append({"memory_id": str(row["id"]), "reason": reason})
 
             for row in cur.execute(
@@ -484,27 +498,14 @@ class Consolidator:
             for row in outliers:
                 flag(row, "embedding_outlier")
 
-            # Orphan/ghost-vector verification after erasures (doc 06 §2):
-            # a tombstone with content or a vector left behind is a bug —
-            # repair it and leave the repair on the record.
-            ghosts = cur.execute(
-                "UPDATE memories SET content='', content_embedding=NULL"
-                " WHERE status='tombstoned' AND (content <> '' OR content_embedding IS NOT NULL)"
-                " RETURNING id, scope_id",
-            ).fetchall()
-            for g in ghosts:
-                self.svc._event(
-                    cur, CONSOLIDATOR, "TOMBSTONE", memory_id=str(g["id"]),
-                    scope_id=g["scope_id"],
-                    details={"repair": True, "reason": "ghost content/vector found by hygiene"},
-                )
-                out["ghosts_repaired"].append(str(g["id"]))
+            out["ghosts_repaired"] = lifecycle.repair_ghosts(cur, self.settings, CONSOLIDATOR)
         return out
 
 
 def main() -> None:
     from .config import settings_from_env
     from .db import make_pool
+    from .service import MemoryService
 
     settings = settings_from_env()
     service = MemoryService(make_pool(settings.database_url), settings)
