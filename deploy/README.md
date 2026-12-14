@@ -26,7 +26,7 @@ backup and restore into the new database.
 | Streamable HTTP MCP | `http://127.0.0.1:8386/mcp` |
 | PostgreSQL with pgvector and pg_trgm | `127.0.0.1:5432` |
 | Migrations | One-shot service, runs after Postgres is healthy |
-| Extraction and consolidation | Scheduled worker with no published port |
+| Extraction, consolidation and optional retention | Scheduled worker with no published port |
 | OpenTelemetry collector | Optional telemetry profile, internal network only |
 | Prometheus | `http://127.0.0.1:9090` with telemetry enabled |
 | Grafana | `http://127.0.0.1:3000` with telemetry enabled |
@@ -35,10 +35,10 @@ Export `MEMORAMUM_API_PORT`, `MEMORAMUM_MCP_PORT`, or `MEMORAMUM_POSTGRES_PORT`
 before running Make to override a host port. Use the same values for smoke checks
 and host commands. The Compose services use production authentication and a
 generated `system:local-admin` token for REST and a separate
-`agent:local` token for MCP. The worker schedules both jobs.
+`agent:local` token for MCP. The worker schedules extraction, consolidation and any enabled retention pass.
 Production mode defaults to lexical retrieval and disables background extraction
 until an [extractor](models.md) is configured. The smoke check verifies both probes,
-REST authentication and input validation, and an authenticated MCP initialize.
+REST authentication and input validation, legacy MCP initialization, modern discovery and the tool catalog.
 Set `MEMORAMUM_EXTRACT_INTERVAL_SECONDS` or `MEMORAMUM_CONSOLIDATE_INTERVAL_SECONDS`
 to override the worker intervals of 60 seconds and 24 hours.
 
@@ -48,6 +48,43 @@ stack, probe both facades, verify worker completion and run the integration suit
 generated test role owns the dedicated `memoramum_test` database so pytest
 can create a private schema per run. Set `MEMORAMUM_TEST_DATABASE_URL` to run
 against another dedicated, disposable database with a name ending in `_test`.
+
+### Scheduled checks and upgrades
+
+Apply migration 0014 with the schema owner and refresh runtime grants before
+starting the new image. This migration adds the model reflection checkpoint
+and rebuilds a partial index on pending confirmations. Allow a maintenance
+window for that index on large tables. Update Python environments with
+`make venv` and rebuild existing images.
+
+| Job | Default interval | What a successful pass means |
+| --- | --- | --- |
+| Extraction | 60 seconds | Due scopes processed, or extraction disabled and backlog preserved. |
+| Consolidation | 24 hours | Maintenance phases completed, including TTL and hygiene. [Model reflection](models.md) runs only on changed batches. |
+| Retention | 300 seconds when enabled | One bounded batch per configured [retention rule](privacy.md). Both rules default to disabled. |
+
+The schedule uses elapsed time from the last successful completion. The
+worker checks the database before each pass. It sleeps at most 30 seconds
+between rounds, plus time spent on active jobs. A failed job stays due.
+Run `docker compose exec -T worker python - < deploy/check-worker.py` to
+verify a recent success for every enabled job. Check backlog age separately.
+Allow active work to drain during shutdown.
+
+The GitHub verification workflow runs on pushes, on demand and on Mondays
+at 03:37 UTC. The scheduled run rebuilds the stack, verifies all three jobs
+with disposable data, tests both MCP generations, checks telemetry, exercises
+recovery and scans the image. It has read-only repository permissions and
+does not deploy or connect to a hosted database.
+
+### MCP routing
+
+Use the existing `/mcp` path. Forward `Authorization`, the `X-Memoramum-*`
+flow headers, `MCP-Protocol-Version`, `MCP-Method` and `MCP-Name` unchanged.
+The 2026-07-28 SDK sends the protocol and client details in `params._meta`
+and uses `server/discover` without a session handshake. A mismatch between
+routing headers and the message fails before tool execution. Legacy clients
+continue to use `initialize`. Keep discovery authenticated and avoid shared
+HTTP caches. See [the tool contract](../docs/04-agent-interface.md).
 
 ### Bootstrap the first organization
 
@@ -154,7 +191,7 @@ ready or run scheduled work.
    `MEMORAMUM_DELEGATIONS`, for example `agent:sage=user:dana`.
 5. Use `/livez` for process liveness and `/readyz` for routing readiness on each
    facade. Restrict probe access at the ingress as appropriate. For the worker,
-   monitor successful extraction and consolidation runs and alert on missed
+   monitor all enabled jobs and alert on missed
    cycles or repeated failures.
 6. Back up the database and rehearse a restore before rollout. Retain the
    previous image and keep a rollback plan that accounts for schema changes.
@@ -171,7 +208,7 @@ ready or run scheduled work.
   dedicated connection per running job and headroom for migration and operators.
   Workers need direct PostgreSQL or session pooling for advisory locks. A
   transaction pooler can release a lock's session between job statements.
-- Check `SELECT name, last_success_at FROM worker_schedule` against both
+- Check `SELECT name, last_success_at FROM worker_schedule` against the
   configured intervals. A disabled extractor completes a pass without draining
   the backlog. The hosted defaults leave embeddings, extraction and reflection
   off. Review [provider inputs](models.md) and validate [PII and retention](privacy.md)

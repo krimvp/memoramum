@@ -28,6 +28,7 @@ quality, never correctness. Run once with `memoramum-consolidate`
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -119,6 +120,12 @@ class OpenAIReflector:
             raise ValueError(f"model reflection cluster size must be from 2 to {MAX_SOURCES}")
         self.endpoint = endpoint
         self.min_cluster = min_cluster
+
+    def batch_digest(self, rows: list[dict]) -> bytes:
+        # Episodic text is immutable. A model/prompt change or a new set of
+        # eligible source IDs invalidates the previous successful batch.
+        args = [self.version, self.endpoint.model, self.min_cluster, [str(r["id"]) for r in rows]]
+        return hashlib.sha256(json.dumps(args).encode()).digest()
 
     def reflect(self, memories: list[dict]) -> list[ReflectionCandidate]:
         sources = bounded_sources(memories)
@@ -225,14 +232,27 @@ class Consolidator:
 
     def run(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(timezone.utc)
-        return {  # the doc 07 §2 job order
-            "merged": self.dedupe(now),
-            "contradictions": self.review_contradictions(now),
-            "promoted": self.promote_staged(now),
-            "reflected": self.reflect(now),
-            "swept": self.sweep(now),
-            "hygiene": self.hygiene(now),
+        jobs = {  # the doc 07 §2 job order
+            "merged": self.dedupe,
+            "contradictions": self.review_contradictions,
+            "promoted": self.promote_staged,
+            "reflected": self.reflect,
+            "swept": self.sweep,
+            "hygiene": self.hygiene,
         }
+        results = {}
+        failure = None
+        for name, run_job in jobs.items():
+            try:
+                results[name] = run_job(now)
+            except Exception as exc:  # noqa: BLE001 - preserve independent jobs
+                # The jobs commit independently. Keep maintenance running
+                # even if a model call failed, and leave the run due for retry.
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+        return results
 
     # ---------- dedupe / merge (doc 07 §2) ----------
 
@@ -317,31 +337,78 @@ class Consolidator:
             ).fetchall()
         batch_limit = MAX_SOURCES if isinstance(self.reflector, OpenAIReflector) else None
         ordering = "m.recorded_at DESC, m.id" if batch_limit else "m.recorded_at"
+        failure = None
         for sr in scope_rows:
-            with self.pipeline.pool.connection() as conn:
-                cur = conn.cursor()
-                erasure.lock_writes(cur)
-                rows = cur.execute(
-                    "SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.kind='episodic'"
-                    f" AND m.status IN ('staged','active') AND {_ELIGIBLE}"
-                    f" ORDER BY {ordering} LIMIT %s",
-                    (sr["scope_id"], batch_limit),
-                ).fetchall()
-                if len(rows) < self.settings.reflection_min_cluster:
+            try:
+                proposals.extend(self._reflect_scope(sr, ordering, batch_limit))
+            except Exception as exc:  # noqa: BLE001 - continue independent scopes
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+        return proposals
+
+    def _reflect_scope(self, sr, ordering, batch_limit):
+        proposals = []
+        with self.pipeline.pool.connection() as conn:
+            cur = conn.cursor()
+            acquired = cur.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS acquired",
+                (f"reflection/{sr['scope_id']}",),
+            ).fetchone()["acquired"]
+            if not acquired:
+                return []
+            erasure.lock_writes(cur)
+            rows = cur.execute(
+                "SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.kind='episodic'"
+                f" AND m.status IN ('staged','active') AND {_ELIGIBLE}"
+                f" ORDER BY {ordering} LIMIT %s",
+                (sr["scope_id"], batch_limit),
+            ).fetchall()
+            if len(rows) < self.settings.reflection_min_cluster:
+                return []
+            digest = None
+            if isinstance(self.reflector, OpenAIReflector):
+                digest = self.reflector.batch_digest(rows)
+                if cur.execute(
+                    "SELECT 1 FROM reflection_state WHERE scope_id=%s AND batch_digest=%s",
+                    (sr["scope_id"], digest),
+                ).fetchone():
+                    return []
+            candidates = self.reflector.reflect(rows)
+            flow = Flow(surface=sr["surface"], container=sr["scope_id"],
+                        session_id=f"reflection:{sr['scope_id']}")
+            for cand in candidates:
+                source_ids = sorted(set(cand.source_memory_ids))
+                # A changed batch can still cite the same subset of sources.
+                # Never create a second open confirmation for that proposal.
+                prior = cur.execute(
+                    "SELECT 1 FROM pending_actions WHERE action='remember' AND resolved_at IS NULL"
+                    " AND requested_by=%s AND source_scope_id=%s"
+                    " AND payload->>'origin_kind'='consolidated' AND payload->>'kind'=%s"
+                    " AND payload->>'content'=%s"
+                    " AND payload->'source_memory_ids' @> %s::jsonb"
+                    " AND payload->'source_memory_ids' <@ %s::jsonb LIMIT 1",
+                    (CONSOLIDATOR.actor, sr["scope_id"], cand.kind, cand.content,
+                     json.dumps(source_ids), json.dumps(source_ids)),
+                ).fetchone()
+                if prior:
                     continue
-                candidates = self.reflector.reflect(rows)
-                flow = Flow(surface=sr["surface"], container=sr["scope_id"],
-                            session_id=f"reflection:{sr['scope_id']}")
-                for cand in candidates:
-                    verdict = self.pipeline.remember(
-                        CONSOLIDATOR, flow, content=cand.content, kind=cand.kind,
-                        origin_kind="consolidated", subjects=list(cand.subjects),
-                        categories=list(cand.categories), justification=cand.justification,
-                        source_memory_ids=list(cand.source_memory_ids), _connection=conn,
-                    )
-                    proposals.append({"scope_id": sr["scope_id"], "content": cand.content,
-                                      "decision": verdict["decision"],
-                                      "memory_id": verdict.get("memory_id")})
+                verdict = self.pipeline.remember(
+                    CONSOLIDATOR, flow, content=cand.content, kind=cand.kind,
+                    origin_kind="consolidated", subjects=list(cand.subjects),
+                    categories=list(cand.categories), justification=cand.justification,
+                    source_memory_ids=source_ids, _connection=conn,
+                )
+                proposals.append({"scope_id": sr["scope_id"], "content": cand.content,
+                                  "decision": verdict["decision"],
+                                  "memory_id": verdict.get("memory_id")})
+            if digest is not None:
+                cur.execute(
+                    "INSERT INTO reflection_state (scope_id, batch_digest) VALUES (%s, %s)"
+                    " ON CONFLICT (scope_id) DO UPDATE SET batch_digest=excluded.batch_digest,"
+                    " processed_at=now()", (sr["scope_id"], digest),
+                )
         return proposals
 
     # ---------- status promotion (doc 03 §4) ----------

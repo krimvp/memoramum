@@ -44,6 +44,12 @@ subjects and categories from the cited memories. Source visibility, write
 policy and staged learning still apply. Quoted evidence does not establish
 that a reflective summary is factually entailed by the cited text.
 
+Successful reflection stores a per-scope [checkpoint](../docs/adr/0031-checkpoint-model-reflection.md)
+in the same transaction. Use versioned model names. The latest 24 eligible
+source IDs, reflector version, minimum cluster size and model name determine
+whether another request is due. Changing an endpoint alone keeps the existing
+checkpoint. A failed batch is retried and does not block cleanup or other scopes.
+
 The application makes one request per embedding or background batch. It
 does not retry HTTP requests internally. Worker scheduling retries a failed job,
 and failed extraction batches retain their owed episodes. A failed embedding

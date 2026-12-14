@@ -37,7 +37,7 @@ stack. A one-shot migration job precedes separate REST, streamable HTTP MCP and
 worker processes ([ADR-0022](adr/0022-hosted-runtime.md)). Both HTTP facades
 require explicit production credentials. Delegation needs an exact grant
 ([ADR-0020](adr/0020-fail-closed-hosted-authentication.md)). Keep stdio for
-trusted local launchers. Production migrations bind each database to a distinct
+trusted local launchers. Both transports support [the modern and legacy MCP lifecycles](adr/0030-support-stateless-mcp-discovery.md). Production migrations bind each database to a distinct
 organization. Every new pool connection and scheduled job checks that binding
 ([ADR-0029](adr/0029-bind-organization-to-database.md)).
 
@@ -51,6 +51,11 @@ can use independently configured model endpoints. Production rejects test provid
 When enabled, retention runs every five minutes by default. Extraction excludes
 past-due excerpts and screens legacy content before processing. Reflection skips
 expired, invalid and quarantined sources and commits per scope.
+Failed extraction and reflection scopes leave healthy scopes free to finish.
+Consolidation still attempts later phases, including expiry sweeps and hygiene,
+after an earlier phase fails. A failed pass leaves its last success unchanged
+and remains due for the next poll. Shutdown finishes an active pass and
+skips new passes.
 
 ## 2. The consolidator
 
@@ -65,7 +70,12 @@ The system's "sleep-time" worker (Letta's sleep-time-agent insight, run as a ser
 | **Decay & sweeps** | Recompute `R`, archive per the rules table in [doc 03 §5](03-lifecycle.md), enforce TTLs (tombstoning where policy demands). |
 | **Hygiene** | Reclassification after classifier upgrades ([doc 06 §4](06-audit-privacy-security.md)), poisoning anomaly checks ([doc 06 §3](06-audit-privacy-security.md)), orphan/ghost-vector verification after erasures. |
 
-Budgeting: consolidator LLM spend is per-scope-capped and prioritized by scope activity — busy scopes get nightly attention, dormant ones weekly. All jobs are idempotent and resumable; a wedged consolidator degrades quality, never correctness (the write path does not depend on it).
+The model reflector considers up to the 24 newest eligible rows in each scope.
+An [atomic checkpoint](adr/0031-checkpoint-model-reflection.md) skips unchanged
+successful batches, including empty ones. Changes to the selected source IDs,
+model name, reflector version or minimum cluster size trigger another pass.
+The interval applies to the deployment. Set cost limits at the provider,
+especially when enabling a pairwise contradiction judge.
 
 ## 3. Reference stack
 

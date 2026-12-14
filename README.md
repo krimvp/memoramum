@@ -92,6 +92,10 @@ The observability surface of [doc 07 §4](docs/07-operations.md) is implemented 
 
 The REST facade authenticates callers with principal-bound bearer tokens ([ADR-0014](docs/adr/0014-bearer-token-rest-auth.md)) — the token, not a caller-asserted header, names the `actor` of every call — falling back to a loopback-only dev-mode shim when no tokens are configured. The MCP facade — the only agent-facing surface — serves the same seven verbs plus confirmation over two transports ([ADR-0015](docs/adr/0015-remote-mcp-streamable-http.md)): per-session stdio, spawned by the surface integration with the principal pair and flow in its environment, and streamable HTTP, served centrally so harnesses connect to the deployed service with the same principal-bound bearer tokens, asserting `on_behalf_of` and the flow in per-request `X-Memoramum-*` headers.
 
+MCP clients can use [stateless discovery or legacy initialization](docs/adr/0030-support-stateless-mcp-discovery.md).
+The [deployment guide](deploy/README.md#scheduled-checks-and-upgrades) covers routing headers,
+worker health and the scheduled verification workflow.
+
 The [doc 07 §5](docs/07-operations.md) failure modes are implemented as specified: a per-surface membership-sync watermark with the 5-minute staleness bound (beyond it, private surface scopes fail closed and other reads note the staleness in their `READ` event), an unreachable policy engine failing writes closed (`503`, queue and retry) and restricting reads to the requesting agent's own `agent:*` scope, and MCP tools returning explicit unavailability — "I can't check my memory right now" — instead of guessing.
 
 ```bash

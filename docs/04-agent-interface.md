@@ -23,6 +23,14 @@ Every call is authenticated as a principal pair (`agent`, optional `on_behalf_of
 
 Seven memory verbs plus `memory_confirm`, for eight registered tools. Tool descriptions and the prompt contract explain when to call them.
 
+The [shared MCP registry](adr/0030-support-stateless-mcp-discovery.md) supports
+legacy initialization and 2026-07-28 discovery. Tools publish structured output
+schemas alongside text, precise inputs and action hints. Additional arguments
+are rejected. An agent must still check the policy verdict, `isError` and
+`unavailable`. Empty recall is a successful `structuredContent.result` array.
+An unavailable recall carries the unavailability object under that same key.
+Only the static catalogs have a positive private cache lifetime.
+
 Production HTTP MCP accepts agent credentials only. Use separate token maps for
 the two facades. Recall accepts limits of 1–100. The REST context budget is
 1–32,768 tokens. REST request bodies are limited to 4 MiB. Apply additional
@@ -35,7 +43,7 @@ connection, rate and payload limits at ingress for both facades.
   "kinds": ["semantic","procedural"],            // optional filter
   "subjects": ["user:dana"],                     // optional: memories ABOUT these principals
   "include_staged": true,                        // default true; policy may force false
-  "as_of": null,                                 // ISO time → historical belief query
+  "as_of": null,                                 // offset-aware ISO time, auditor permission required
   "limit": 8 }
 ```
 

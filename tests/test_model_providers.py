@@ -142,8 +142,22 @@ def test_model_providers_use_policy_and_persist_provenance(endpoint, svc, pool):
     )["memory_id"]
     with pool.connection() as conn:
         conn.execute("UPDATE memories SET expires_at=now() WHERE id=%s", (expired,))
+    endpoint["invalid"] = True
+    with pytest.raises(ModelProviderError, match="ungrounded"):
+        Consolidator(models).reflect(now)
+    with pool.connection() as conn:
+        assert not conn.execute("SELECT FROM reflection_state WHERE scope_id=%s", (scope,)).fetchone()
+    endpoint["invalid"] = False
     reflected, = [item for item in Consolidator(models).reflect(now) if item["scope_id"] == scope]
     assert reflected["decision"] == "allow"
+    calls = len(endpoint["calls"])
+    assert Consolidator(models).reflect(now) == []
+    assert len(endpoint["calls"]) == calls
+    models.remember(SAGE_FOR_DANA, flow, content="New amethyst release evidence.",
+                    kind="episodic", origin_kind="explicit_user_ask")
+    calls = len(endpoint["calls"])
+    Consolidator(models).reflect(now)
+    assert len(endpoint["calls"]) > calls
     status = models.status(SYSTEM, memory_id=reflected["memory_id"])
     assert status["provenance"]["origin_kind"] == "consolidated"
     assert status["memory"]["categories"] == ["rollback"]

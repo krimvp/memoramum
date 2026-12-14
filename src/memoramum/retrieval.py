@@ -74,8 +74,8 @@ def _candidate_filters(
         where.append("m.status <> 'tombstoned'")
         where.append("m.recorded_at <= %s")
         params.append(as_of)
-        where.append("(m.invalid_at IS NULL OR m.invalid_at > %s)")
-        params.append(as_of)
+        # A retroactive invalid_at marks when the fact changed in the world.
+        # Only the later lifecycle event marks when the service learned that.
         where.append(
             "NOT EXISTS (SELECT 1 FROM memory_events e WHERE e.memory_id = m.id"
             " AND e.action IN ('SUPERSEDE','DEPRECATE','ARCHIVE','REJECT','TOMBSTONE','FORGET')"

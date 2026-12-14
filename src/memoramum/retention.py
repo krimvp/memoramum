@@ -37,7 +37,8 @@ _EPISODES = """
 _PENDING = """
     SELECT id, CASE WHEN resolved_at IS NULL THEN 'expired' ELSE 'copy_removed' END AS disposition
     FROM pending_actions WHERE created_at <= %s
-      AND (payload <> '{}'::jsonb OR note IS NOT NULL OR ask_prompt NOT IN ('[expired]', '[erased]'))
+      AND (resolved_at IS NULL OR payload <> '{}'::jsonb OR note IS NOT NULL
+           OR ask_prompt NOT IN ('[expired]', '[erased]', '[resolved]'))
     ORDER BY created_at, id LIMIT %s FOR UPDATE
 """
 _SCRUB_EPISODES = "UPDATE episodes SET content=NULL"

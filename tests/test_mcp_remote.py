@@ -133,3 +133,81 @@ def test_dev_mode_header_shim(dev_client):
 
     _, err = _call(dev_client, "memory_recall", {"query": "deploy freeze"}, FLOW_HEADERS)
     assert err is not None and "dev mode requires X-Memoramum-Actor" in err
+
+
+MODERN = "2026-07-28"
+
+
+def _modern(client, method, params, *, auth=AUTH, override=None):
+    headers = {
+        **MCP_HEADERS, **auth, **FLOW_HEADERS,
+        "mcp-protocol-version": MODERN, "mcp-method": method,
+    }
+    if "name" in params:
+        headers["mcp-name"] = params["name"]
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientInfo": {"name": "integration", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    return client.post("/mcp", headers={**headers, **(override or {})}, json={
+        "jsonrpc": "2.0", "id": 77, "method": method, "params": {**params, "_meta": meta},
+    })
+
+
+def test_stateless_discovery_and_tool_contracts(client):
+    assert _modern(client, "server/discover", {}, auth={}).status_code == 401
+    discovery = _modern(client, "server/discover", {}).json()["result"]
+    assert MODERN in discovery["supportedVersions"]
+    assert "Remember when" in discovery["instructions"]
+    assert "subscriptions" not in discovery["capabilities"]
+    listed = _modern(client, "tools/list", {}).json()["result"]
+    assert listed["cacheScope"] == "private" and listed["ttlMs"] == 60_000
+    catalog = {tool["name"]: tool for tool in listed["tools"]}
+    assert len(catalog) == 8
+    for tool in catalog.values():
+        assert tool["title"] and tool["outputSchema"]["type"] == "object"
+        assert tool["inputSchema"]["additionalProperties"] is False
+        assert "ctx" not in tool["inputSchema"]["properties"]
+    assert catalog["memory_forget"]["annotations"]["destructiveHint"]
+    assert catalog["memory_status"]["annotations"]["readOnlyHint"]
+    recall = catalog["memory_recall"]["inputSchema"]["properties"]
+    assert "as_of" in recall and recall["limit"]["maximum"] == 100
+    assert catalog["memory_remember"]["inputSchema"]["properties"]["kind"]["enum"] == [
+        "semantic", "episodic", "procedural", "profile",
+    ]
+
+
+def test_modern_tools_use_request_identity_and_validate_before_dispatch(client, svc, monkeypatch):
+    writes = []
+    original = svc.remember
+
+    def remember(*args, **kwargs):
+        writes.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "remember", remember)
+    args = {"content": "The sapphire release uses a recorded checklist."}
+    params = {"name": "memory_remember", "arguments": args}
+    for mismatch in ({"mcp-method": "tools/list"}, {"mcp-name": "memory_recall"}):
+        rejected = _modern(client, "tools/call", params, override=mismatch)
+        assert rejected.status_code == 400
+    for invalid in ({"origin_kind": "imported"}, {"content": " "}, {"org": "other"}):
+        reply = _modern(client, "tools/call", {**params, "arguments": {**args, **invalid}})
+        assert reply.json()["result"]["isError"]
+    assert not writes
+    result = _modern(client, "tools/call", params).json()["result"]
+    assert len(writes) == 1 and writes[0].actor == "agent:sage"
+    assert writes[0].on_behalf_of == "user:dana"
+    assert result["structuredContent"]["decision"] == "stage"
+    mid = result["structuredContent"]["memory_id"]
+    reply = _modern(client, "tools/call", {
+        "name": "memory_recall", "arguments": {"query": "sapphire checklist"},
+    }).json()["result"]
+    assert any(hit["id"] == mid for hit in reply["structuredContent"]["result"])
+    assert "ttlMs" not in reply
+    for extra in ({"limit": 101}, {"limit": True}, {"as_of": "2026-02-01T10:00:00Z"}):
+        reply = _modern(client, "tools/call", {
+            "name": "memory_recall", "arguments": {"query": "sapphire", **extra},
+        }).json()["result"]
+        assert reply["isError"]

@@ -84,6 +84,9 @@ def schema_ready(pool: ConnectionPool) -> bool:
                    AND has_table_privilege('worker_schedule', 'SELECT')
                    AND has_table_privilege('memory_source_scopes', 'SELECT')
                    AND has_table_privilege('extraction_receipts', 'SELECT')
+                   AND has_table_privilege('reflection_state', 'SELECT')
+                   AND has_table_privilege('reflection_state', 'INSERT')
+                   AND has_table_privilege('reflection_state', 'UPDATE')
                    AND has_table_privilege('privacy_retention_receipts', 'INSERT')
                    AND (SELECT count(*) FROM schema_migrations WHERE name = ANY(%s)) = %s
                    AS ready

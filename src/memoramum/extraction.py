@@ -33,6 +33,12 @@ from .model_provider import (
 )
 from .principals import Flow, Principal
 
+_OWED_EPISODE = (
+    "e.content IS NOT NULL"
+    " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
+    " AND (%s = 0 OR e.recorded_at > clock_timestamp() - make_interval(days => %s))"
+)
+
 
 @dataclass(frozen=True)
 class ExtractionCandidate:
@@ -154,10 +160,19 @@ class ExtractionWorker:
             return {}  # disabled extraction leaves episodes owed to a future extractor
         now = now or datetime.now(timezone.utc)
         out: dict = {}
+        failure = None
         for scope in self.due_scopes(now):
             if only_scopes is not None and scope["scope_id"] not in only_scopes:
                 continue
-            out[scope["scope_id"]] = self._run_scope(scope["scope_id"])
+            try:
+                out[scope["scope_id"]] = self._run_scope(scope["scope_id"])
+            except Exception as exc:  # noqa: BLE001 - preserve independent scopes
+                # A failed scope keeps its owed episodes. Continue the other
+                # transactions before reporting the job failure to the scheduler.
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
         return out
 
     def due_scopes(self, now: datetime) -> list[dict]:
@@ -165,13 +180,14 @@ class ExtractionWorker:
         (newest older than the debounce) or past the accumulation cap."""
         debounce = timedelta(minutes=self.settings.extraction_debounce_minutes)
         cap = timedelta(hours=self.settings.extraction_cap_hours)
+        days = retention.settings_from_env().raw_episode_days
         with self.svc.pool.connection() as conn:
             rows = conn.cursor().execute(
                 "SELECT e.scope_id, min(e.occurred_at) AS oldest, max(e.occurred_at) AS newest"
                 " FROM episodes e"
-                " WHERE e.content IS NOT NULL"
-                " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
+                f" WHERE {_OWED_EPISODE}"
                 " GROUP BY e.scope_id ORDER BY e.scope_id",
+                (days, days),
             ).fetchall()
         return [r for r in rows if r["newest"] <= now - debounce or r["oldest"] <= now - cap]
 
@@ -194,9 +210,7 @@ class ExtractionWorker:
         batch_limit = MAX_SOURCES if isinstance(self.extractor, OpenAIExtractor) else None
         episodes = cur.execute(
             "SELECT e.* FROM episodes e"
-            " WHERE e.scope_id = %s AND e.content IS NOT NULL"
-            " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
-            " AND (%s = 0 OR e.recorded_at > clock_timestamp() - make_interval(days => %s))"
+            f" WHERE e.scope_id = %s AND {_OWED_EPISODE}"
             " ORDER BY e.occurred_at, e.id LIMIT %s",
             (scope_id, days, days, batch_limit),
         ).fetchall()

@@ -147,8 +147,7 @@ async def test_mcp_tools_return_explicit_unavailability(svc, monkeypatch):
     for tool, args in (("memory_recall", {"query": "anything"}),
                        ("memory_remember", {"content": "anything"})):
         result = await server.call_tool(tool, args)
-        blocks = result[0] if isinstance(result, tuple) else result
-        payload = json.loads(blocks[0].text)
+        payload = json.loads(result.content[0].text)
         assert payload["unavailable"] is True
         assert payload["say"] == "I can't check my memory right now."
 

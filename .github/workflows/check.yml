@@ -3,6 +3,9 @@ name: Verify Memoramum
 on:
   push:
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 3 * * 1'
 
 permissions:
   contents: read
@@ -13,7 +16,7 @@ concurrency:
 
 jobs:
   integration:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -29,6 +32,9 @@ jobs:
         run: |
           make venv setup
           echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318" > .env
+          # Compose-only settings keep pytest's retention defaults independent.
+          echo "MEMORAMUM_RAW_EPISODE_RETENTION_DAYS=30" >> .env
+          echo "MEMORAMUM_PENDING_ACTION_RETENTION_DAYS=30" >> .env
           docker compose config --quiet
       - name: Build, probe and test against PostgreSQL
         run: make check

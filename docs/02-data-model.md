@@ -10,6 +10,8 @@ Operational tables also track the production organization binding
 (`deployment_identity`, a singleton writable only by the schema owner) and
 age-based cleanup of raw excerpts and confirmation copies
 (`privacy_retention_receipts`, append-only for the runtime role).
+A separate `reflection_state` row holds the most recent successful model batch
+digest and timestamp for each scope ([ADR-0031](adr/0031-checkpoint-model-reflection.md)).
 These controls are independent of memory validity and subject erasure.
 
 ## 1. Scopes

@@ -1,10 +1,10 @@
-"""The MCP facade: the six doc 04 §1 verbs plus memory_confirm, and the
-prompt contract."""
+"""All eight memory tools and the prompt contract on the stdio transport."""
 
-import json
+import sys
 
 import pytest
-from conftest import DEPLOYS_FLOW, SAGE_FOR_DANA
+from conftest import DEPLOYS_FLOW, SAGE_FOR_DANA, TEST_DB
+from mcp import Client, StdioServerParameters
 
 from memoramum.mcp_server import build_server
 
@@ -30,25 +30,32 @@ async def test_remember_then_recall_via_tools(server):
         "origin_kind": "explicit_user_ask",
         "justification": "dana asked to keep this",
     })
-    verdict = _payload(result)
+    verdict = result.structured_content
     assert verdict["decision"] == "allow" and verdict["status"] == "active"
 
     result = await server.call_tool("memory_recall", {"query": "staging environment refresh"})
-    contents = _payload(result, many=True)
+    contents = result.structured_content["result"]
     assert any(m["id"] == verdict["memory_id"] for m in contents)
 
 
-def _payload(result, many=False):
-    # FastMCP returns content blocks (and, on newer versions, a structured
-    # payload alongside). Normalize to plain dicts.
-    if isinstance(result, tuple):
-        blocks, structured = result
-        if structured is not None:
-            value = structured.get("result", structured)
-            return value
-    else:
-        blocks = result
-    texts = [json.loads(b.text) for b in blocks if getattr(b, "text", None)]
-    if many:
-        return texts if len(texts) != 1 or isinstance(texts[0], dict) else texts[0]
-    return texts[0]
+@pytest.mark.parametrize(("mode", "version"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])
+async def test_stdio_subprocess_negotiation_and_tool_use(svc, mode, version):
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-c", "from memoramum.mcp_server import main; main()"],
+        env={
+            "MEMORAMUM_DATABASE_URL": TEST_DB,
+            "MEMORAMUM_AGENT": "agent:sage",
+            "MEMORAMUM_ON_BEHALF_OF": "user:dana",
+            "MEMORAMUM_SURFACE": "slack",
+            "MEMORAMUM_CONTAINER": "channel/C0DEP",
+        },
+    )
+    async with Client(params, mode=mode, read_timeout_seconds=10) as client:
+        assert client.protocol_version == version
+        assert client.server_info.name == "memoramum" and client.server_info.version
+        assert len((await client.list_tools()).tools) == 8
+        prompt = await client.get_prompt("prompt_contract")
+        assert "Remember when" in prompt.messages[0].content.text
+        result = await client.call_tool("memory_recall", {"query": "qzxunseenstdio"})
+        assert not result.is_error and result.structured_content == {"result": []}
