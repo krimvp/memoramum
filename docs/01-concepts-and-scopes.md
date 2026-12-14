@@ -6,6 +6,10 @@ See the [glossary](../README.md#glossary) for one-line definitions; this documen
 
 ---
 
+A production scope tree has one organization root. Each installation owns a
+distinct database, organization ID and credentials. Scope resolution never crosses
+that boundary ([ADR-0029](adr/0029-bind-organization-to-database.md)).
+
 ## 1. Memory
 
 A **memory** is the atomic unit of the system: a piece of knowledge an agent can recall later. Design commitments:

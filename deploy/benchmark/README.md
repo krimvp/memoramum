@@ -29,8 +29,15 @@ assembly and writes through the same service entry points as REST and MCP.
 | `--iterations` | 50 | Operations per worker |
 | `--limit` | 8 | Results per deliberate recall, including recall@k |
 | `--seed` | 42 | Per-reader operation order |
-| `--embedder` | hash | Local deterministic hash vectors or lexical-only `none` |
+| `--embedder` | hash | Local hash vectors, lexical-only `none`, or opt-in `openai` |
 | `--thresholds` | built-in | Path to a JSON object overriding individual thresholds |
+
+To compare with an approved endpoint, set the [embedding variables](../models.md)
+and pass `--embedder openai`. Start with `--background-rows 0 --readers 1 --writers 1 --iterations 10`.
+This sends synthetic text to the endpoint and may incur charges. Use an isolated
+test configuration with other providers disabled. The small relevance fixture
+checks known facts and permission boundaries. Evaluate domain-specific relevance
+on a separate labeled corpus before choosing a model.
 
 Successful operation latencies use nearest-rank p50, p95 and p99 and include
 pool acquisition, policy evaluation, PostgreSQL transactions and audit writes.

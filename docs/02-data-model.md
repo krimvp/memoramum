@@ -6,6 +6,12 @@ Four core tables: `scopes`, `episodes`, `memories` (+ `memory_provenance`), `mem
 
 ---
 
+Operational tables also track the production organization binding
+(`deployment_identity`, a singleton writable only by the schema owner) and
+age-based cleanup of raw excerpts and confirmation copies
+(`privacy_retention_receipts`, append-only for the runtime role).
+These controls are independent of memory validity and subject erasure.
+
 ## 1. Scopes
 
 ```sql

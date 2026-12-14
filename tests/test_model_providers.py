@@ -149,3 +149,29 @@ def test_model_providers_use_policy_and_persist_provenance(endpoint, svc, pool):
     assert status["memory"]["categories"] == ["rollback"]
     assert {s["source_id"] for s in status["sources"] if s["source_type"] == "memory"} == mids
     assert all(auth == "Bearer test-key" for _, _, auth in endpoint["calls"])
+
+
+def test_extraction_screens_legacy_rows_before_model_call(endpoint, svc, pool, monkeypatch):
+    scope = "channel/MODELPRIVACY"
+    svc.create_scope(SYSTEM, scope_id=scope, family="container",
+                     parent_scope_id="workspace/T024B", surface="slack")
+    svc.set_relation(SYSTEM, scope, "writer_agent", "agent:sage")
+    now = datetime.now(timezone.utc)
+    ids = [
+        svc.register_episode(
+            SYSTEM, scope_id=scope, source_kind="slack_message", external_ref={},
+            content=text, occurred_at=now - timedelta(days=2),
+        )["id"]
+        for text in ("BSN: 123.456.782", "past the retention deadline", "deploy complete")
+    ]
+    with pool.connection() as conn:
+        conn.execute("UPDATE episodes SET recorded_at=now()-interval '2 days' WHERE id=%s", (ids[1],))
+    monkeypatch.setenv("MEMORAMUM_RAW_EPISODE_RETENTION_DAYS", "1")
+    settings = Settings(database_url=TEST_DB, environment="production",
+                        attestation_key="a" * 48, extractor="openai")
+    worker = ExtractionWorker(MemoryService(pool, settings))
+    worker.run(now, only_scopes=[scope])
+    worker.run(now, only_scopes=[scope])
+    (path, body, _), = endpoint["calls"]
+    assert path == "/v1/chat/completions"
+    assert json.loads(body["messages"][1]["content"]) == {"0": "deploy complete"}

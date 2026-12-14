@@ -9,6 +9,12 @@ The [reference implementation](adr/0007-python-reference-implementation.md) expo
 
 Agents reach the MCP facade one of two ways. A surface integration can launch a trusted per-session stdio server with the principal pair and flow in its environment. A harness can connect over streamable HTTP and authenticate with the same principal-bound bearer tokens as REST. The harness supplies the flow and optional `on_behalf_of` in per-request `X-Memoramum-*` headers. Production HTTP requires an explicit grant for that delegation and an MCP `Host` allowlist. [ADR-0015](adr/0015-remote-mcp-streamable-http.md) · [ADR-0020](adr/0020-fail-closed-hosted-authentication.md)
 
+With [issuer-signed identity](adr/0025-issuer-signed-http-identity.md), the user
+and session on a delegated call must match the signed claims. An agent cannot
+switch users by editing a header. Optional [model providers](adr/0026-openai-compatible-models.md)
+use the same policy and source checks as the built-in paths. The selected
+embedding model receives retrieval queries and focus text.
+
 Every call is authenticated as a principal pair (`agent`, optional `on_behalf_of` user) and carries a **flow context** — surface, container, session id — from which the service resolves the scope chain. For dev-time flows (`surface:ide`) the context also names the project it works against and the paths it touched, which the service maps onto the *existing* `project/*` and `module:*` scopes ([ADR-0012](adr/0012-dev-time-agent-surface.md)). Agents never name raw scope ids in reads; they describe where they are, the service decides what that makes visible.
 
 ---

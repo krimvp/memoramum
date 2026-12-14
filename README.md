@@ -2,7 +2,9 @@
 
 Memoramum is the design for a **standalone memory service** that lets heterogeneous AI agents — a Slack assistant, an MR-review agent, tomorrow's surfaces — **learn, remember, and forget**, under an explicit policy, with every memory **auditable** from the moment it was proposed to the moment it was erased.
 
-This repository contains the architecture and design documentation, and a **reference implementation** that follows the design's phased rollout ([doc 07 §6](docs/07-operations.md)) — currently at **P5** (dev-time & module scopes), the final phase. The docs are normative; the code implements them.
+The [rollout contract](docs/07-operations.md) covers the core memory service
+(P1–P5) and its hosted features (P6–P10). The design documents define the
+contract. Each hosted installation serves one organization.
 
 ## Run locally
 
@@ -19,10 +21,18 @@ facades use separate generated credentials. Start with the [deployment guide](de
 to bootstrap the first organization, enable OpenTelemetry or host the image.
 Keep the local secrets with the database volume.
 
-The hosted profile enforces explicit identity and delegation. It supports lexical
-and literal retrieval, exact matching and rule-based PII detection. Model-backed
-extraction, embeddings and reflection require provider integration. See the
-[operations contract](docs/07-operations.md) for deployment boundaries and targets.
+The hosted profile checks identity, delegation and database ownership. Lexical
+retrieval, exact duplicate matching and structured PII screening work locally.
+[Model providers](deploy/models.md) are opt-in. The [hosting review](deploy/REVIEW.md)
+lists the checks to repeat in your own environment before going live.
+
+| Task | Where to start |
+| --- | --- |
+| Run the local dashboards and verify telemetry | `make monitoring` |
+| Configure issuer-signed tokens and revocation | [Identity](deploy/identity.md) |
+| Deploy one release per organization | [Helm](deploy/helm/README.md) |
+| Measure retrieval and exercise failover | [Benchmark](deploy/benchmark/README.md) and `make drill` |
+| Set retention and recover after erasure | [Privacy](deploy/privacy.md) and [recovery](deploy/recovery/README.md) |
 
 ## Why this exists
 

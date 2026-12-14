@@ -82,7 +82,7 @@ def rehearse(root, *, include_recovery=False):
             "--locale=C",
         )
         start(primary, ports[0])
-        migrate(url(ports[0]))
+        migrate(url(ports[0]), org_scope_id="org:drill")
         cli(
             "pg_basebackup",
             "-D",
@@ -102,12 +102,12 @@ def rehearse(root, *, include_recovery=False):
             target_session_attrs="read-write",
             **login,
         )
-        with make_pool(cluster) as pool:
+        with make_pool(cluster, org_scope_id="org:drill") as pool:
             if not schema_ready(pool):
                 raise RuntimeError("initial primary not ready")
             # Write after the base backup. Observing this on standby proves
             # WAL replay has caught up for the exact checkpoint under test.
-            run_job(cluster, "failover-drill", lambda: None)
+            run_job(cluster, "failover-drill", lambda: None, org_scope_id="org:drill")
             with psycopg.connect(url(ports[1]), autocommit=True) as replica:
 
                 def replicated():
@@ -132,7 +132,9 @@ def rehearse(root, *, include_recovery=False):
                 conn.execute(
                     "INSERT INTO scopes (id, family) VALUES ('org:drill', 'org')"
                 )
-            if run_job(cluster, "failover-drill", lambda: None, interval=3600):
+            if run_job(
+                cluster, "failover-drill", lambda: None, interval=3600, org_scope_id="org:drill"
+            ):
                 raise RuntimeError("successful job replayed after failover")
             elapsed = time.monotonic() - started
             if include_recovery:

@@ -399,7 +399,7 @@ def parse_args(argv=None):
     )
     parser.add_argument("--limit", type=int, default=8, help="k for deliberate recall")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--embedder", choices=("none", "hash"), default="hash")
+    parser.add_argument("--embedder", choices=("none", "hash", "openai"), default="hash")
     parser.add_argument(
         "--thresholds",
         type=argparse.FileType("r"),

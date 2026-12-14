@@ -37,15 +37,20 @@ stack. A one-shot migration job precedes separate REST, streamable HTTP MCP and
 worker processes ([ADR-0022](adr/0022-hosted-runtime.md)). Both HTTP facades
 require explicit production credentials. Delegation needs an exact grant
 ([ADR-0020](adr/0020-fail-closed-hosted-authentication.md)). Keep stdio for
-trusted local launchers. Separate organizations need separate deployments.
+trusted local launchers. Production migrations bind each database to a distinct
+organization. Every new pool connection and scheduled job checks that binding
+([ADR-0029](adr/0029-bind-organization-to-database.md)).
 
 A scheduled worker checks extraction every minute and consolidation daily by
 default. Each successful job advances its own database schedule. Extraction
 commits a scope's outputs and per-episode receipts in the same transaction
 ([ADR-0023](adr/0023-atomic-extraction-receipts.md)). Disabled extraction leaves
 the backlog untouched. Hosted defaults use lexical and literal search, exact
-matching and regex PII analysis. Embeddings, extraction and reflection need
-production providers. Test stand-ins are refused in production.
+matching and structured local PII analysis. Embeddings, extraction and reflection
+can use independently configured model endpoints. Production rejects test providers.
+When enabled, retention runs every five minutes by default. Extraction excludes
+past-due excerpts and screens legacy content before processing. Reflection skips
+expired, invalid and quarantined sources and commits per scope.
 
 ## 2. The consolidator
 
@@ -117,7 +122,11 @@ error rates, latency and overdue `worker_schedule.last_success_at` values.
 
 ## 6. Phased rollout
 
-Each phase is shippable and useful on its own; nothing later requires reworking earlier data (the schema carries all fields from day one; later phases *populate* them). The reference implementation in `src/` lands strictly by these phases ([ADR-0007](adr/0007-python-reference-implementation.md)).
+Use the numbered migrations packaged with the [reference implementation](adr/0007-python-reference-implementation.md).
+The health endpoint retains the P5 core phase for compatibility. Check readiness
+and the image digest when verifying hosted releases. Automated checks cover
+the implementation. Repeat the [rollout checks](../deploy/REVIEW.md) with the
+actual identity provider, model, cluster and workload before go-live.
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
@@ -126,6 +135,11 @@ Each phase is shippable and useful on its own; nothing later requires reworking 
 | **P3 — Policy & promotion** | Full learning-policy engine (layers, strategies, `ask` flows); scope promotion with confirmations; PII pipeline; sensitivity ceilings & trust floors; user preference layer. | Scenario steps 3–4 across two scopes; policy simulation mode working. |
 | **P4 — Background learning & cross-surface** | Extraction workers (`agent_observed`); consolidator full job set; second surface (MR-review agent) + subject scopes in anger; quarantine tooling; erasure pipeline hardened (attestation). | The full worked scenario, verbatim, across Slack + GitLab. |
 | **P5 — Dev-time & module scopes** | `module` scope family + path-glob boundary config (`module_paths`); `mr → module` / `module → project` promotions; personal dev-time surface (`surface:ide`) with client-registered episodes (`memory_observe`); dev-time routing defaults. | The module-scope scenario: dev-time observation → shared scope; MR candidates across modules; `mr → module` promotion via `module_owner`; sibling-module contradiction isolation; a later MR surfacing only its own module's convention — runs as `tests/test_module_scenario.py`. |
+| **P6 — Hosted identity** | [Issuer-signed access tokens](adr/0025-issuer-signed-http-identity.md) for both HTTP facades. | Reject invalid issuer, audience, expiry, revoked IDs and unauthorized delegation. Exercise key rotation. |
+| **P7 — Model integrations** | [Optional embedding, extraction and reflection](adr/0026-openai-compatible-models.md) with offline vector rebuild. | Verify provider contracts over HTTP, reject malformed evidence and preserve provenance. Evaluate the selected model separately. |
+| **P8 — Load and recovery** | [Mixed workloads](../deploy/benchmark/README.md), physical standby promotion and [erasure replay](adr/0027-seal-restore-until-erasure-replay.md). | Gate latency, retrieval and visibility on synthetic data. Reject read-only targets and damaged backups. Restore in isolation. |
+| **P9 — Hosting** | [Helm](../deploy/helm/README.md), image scanning, dashboards and alerts. | Render release profiles and exercise the Compose stack with the collector. Reject fixable high and critical findings in the release image. |
+| **P10 — Privacy operations** | [Minimize working copies](adr/0028-bound-private-working-copies.md) and record each cleanup. | Exercise structured screening, expiry, batch limits and atomic receipts. |
 
 Deliberately **not** in scope until a trigger fires: knowledge-graph retrieval, multi-tenancy, cross-org sharing, agent-to-agent memory exchange outside shared scopes.
 

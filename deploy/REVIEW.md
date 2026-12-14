@@ -18,6 +18,18 @@ boundary for facts, evidence, decisions and reads.
 | Duplicate scheduling, migration races and local time zones affected reliability. The test fixture dropped the public schema. | Persist successful runs, coordinate jobs and migrations, set pooled connections to UTC and isolate each test run in a private schema. | [Hosting tests](../tests/test_hosting.py) and [fixture](../tests/conftest.py) |
 | Operational diagnostics lacked consistent correlation and data minimization. | Emit structured logs, request IDs, traces and metrics at the process boundary. Exercise actual OTLP payloads. | [Telemetry tests](../tests/test_telemetry.py) |
 
+## Hosted release checks
+
+The follow-up review starting at `6867be6` adds these repeatable checks.
+
+| Boundary | Evidence | Still specific to the installation |
+| --- | --- | --- |
+| Organization and identity | [Database mismatch](../tests/test_enterprise_contract.py) and [signed access token tests](../tests/test_oidc_identity.py) | Unique org IDs, TLS, issuer mappings, key distribution and revocation latency |
+| Models and visibility | [Local HTTP provider tests](../tests/test_model_providers.py), [vector rebuild](../tests/test_reembed.py) and [mixed workload](benchmark/README.md) | Model quality, egress terms, throughput and token cost on representative traffic |
+| Recovery | [Standby promotion](ha/failover.py) and [backup replay](recovery/README.md) | Managed database failover, backup protection, independent erasure history and recovery objectives |
+| Packaging and signals | [Helm profiles](helm/README.md), image scan and [monitoring check](monitoring/check.py) | Cluster policy, trusted registry, real ingress, durable telemetry and alert delivery |
+| Privacy | [Retention tests](../tests/test_privacy_retention.py) and [screening fixtures](privacy.md) | Data classification coverage, retention periods and review of older copies |
+
 ## Rollout decision
 
 Start with the [local stack](README.md) and a private staging environment.

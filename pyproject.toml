@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "memoramum"
 version = "0.1.0"
-description = "Reference implementation of the Memoramum memory service (rollout phase P5)"
+description = "Reference implementation of the Memoramum memory service for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

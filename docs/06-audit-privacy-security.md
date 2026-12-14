@@ -101,14 +101,27 @@ Run the network-facing service with `MEMORAMUM_ENV=production` behind a TLS-term
 | Setting | Production requirement |
 |---|---|
 | `MEMORAMUM_DATABASE_URL` / `MEMORAMUM_DATABASE_URL_FILE` | Explicit Postgres connection string. |
-| `MEMORAMUM_API_TOKENS` / `MEMORAMUM_API_TOKENS_FILE` | Required for HTTP facades. Comma-separated `principal=token` entries with one principal per token. |
+| `MEMORAMUM_API_TOKENS` / `MEMORAMUM_API_TOKENS_FILE` | Static mode only. Comma-separated `principal=token` entries with one principal per token. |
+| `MEMORAMUM_OIDC_CONFIG_FILE` | Alternative to static tokens. Pin issuer, audience, verification keys, principal mappings and revoked token IDs ([ADR-0025](adr/0025-issuer-signed-http-identity.md)). |
 | `MEMORAMUM_ATTESTATION_KEY` / `MEMORAMUM_ATTESTATION_KEY_FILE` | Dedicated signing secret. Use the same key across process roles and replicas. |
 | `MEMORAMUM_MCP_ALLOWED_HOSTS` | Required for streamable HTTP MCP. Comma-separated Host values received by the app. Each can include an exact port or `:*` for any port. |
 | `MEMORAMUM_DELEGATIONS` | Optional exact `agent:<id>=user:<id>` grants, comma-separated. An omitted or empty list denies all delegated calls. |
 
-Generate independent credentials and a signing key using a cryptographic random source, for example `secrets.token_urlsafe(32)` in Python. Production checks a 32-character minimum and bearer-compatible syntax. Static credentials rotate through configuration and restart. Keep Authorization headers out of edge logs. The hosted defaults use lexical retrieval, exact duplicate checking, and regex PII screening, with extraction and reflection off. Production rejects the `hash`, `overlap`, `marker`, and `theme` test providers and requires PII screening.
+Generate independent credentials and a signing key using a cryptographic random source, for example `secrets.token_urlsafe(32)` in Python. Production checks a 32-character minimum and bearer-compatible syntax. Static credentials rotate through configuration and restart. Keep Authorization headers out of edge logs. The hosted defaults use lexical retrieval, exact duplicate checking, and structured local PII screening, with extraction and reflection off. Production rejects the `hash`, `overlap`, `marker`, and `theme` test providers and requires PII screening.
+
+Choose exactly one HTTP identity mode per facade. Reserve `system:*` for
+trusted platform administration. Use [the identity runbook](../deploy/identity.md)
+for key rotation, delegation and token lifetimes.
 
 ## 4. PII pipeline
+
+Production omits recognized sensitive excerpts at intake. The local analyzer
+covers specific patterns and lacks general name recognition. [Age limits](adr/0028-bound-private-working-copies.md)
+on excerpts and pending copies require explicit configuration. Keep secrets
+out of metadata. Approve all [model data flows](adr/0026-openai-compatible-models.md)
+before enabling model calls. Restore backups in isolation and reconcile later
+erasures before admitting traffic ([ADR-0027](adr/0027-seal-restore-until-erasure-replay.md)).
+The diagram below describes the design target.
 
 Runs inside the write pipeline's *classify* step ([doc 05 §2](05-policy.md)), before anything is stored or embedded:
 

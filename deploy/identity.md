@@ -1,8 +1,9 @@
 # OIDC identity for hosted HTTP
 
 Configure the issuer to mint JWT access tokens for a dedicated Memoramum
-audience. Set `MEMORAMUM_OIDC_CONFIG_FILE` on REST and MCP to the same read-only
-JSON configuration and clear `MEMORAMUM_API_TOKENS` and
+audience. Set `MEMORAMUM_OIDC_CONFIG_FILE` on each HTTP facade to its read-only
+JSON configuration. Use distinct audiences for REST and MCP per organization.
+Clear `MEMORAMUM_API_TOKENS` and
 `MEMORAMUM_API_TOKENS_FILE`. Keep the production MCP Host allowlist and use TLS
 for requests. See [ADR-0025](../docs/adr/0025-issuer-signed-http-identity.md).
 
@@ -18,7 +19,8 @@ for requests. See [ADR-0025](../docs/adr/0025-issuer-signed-http-identity.md).
 
 Use a claim whose values the issuer assigns and reserves for the lifetime of the
 principal. In particular, keep service subjects exclusive to service clients.
-Grant those clients only the roles their system principals need. Configure their
+Every `system:*` principal has trusted platform authority. Keep these mappings
+exclusive to administrative clients and omit them from MCP. Configure their
 issuer client-credentials access tokens with a lifetime of at most 300 seconds.
 
 Send the credential as `Authorization: Bearer <access-token>`. The token

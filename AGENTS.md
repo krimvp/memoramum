@@ -3,8 +3,8 @@
 ## What this repository is
 
 Memoramum is the design for a standalone memory service for AI agents, plus a **reference
-implementation that follows the design's phased rollout** (doc 07 §6) — currently at **P5**,
-the final phase.
+implementation that follows the design's phased rollout** (doc 07 §6) with **P1–P5** core behavior
+and **P6–P10** hosted operations.
 The ~1,300 lines of tightly cross-referenced Markdown remain the **normative** artifact:
 code implements the docs, never the other way around. "Working on this repo" means keeping
 the docs mutually consistent *and* keeping `src/` an exact implementation of them.
@@ -17,7 +17,7 @@ pyproject.toml, Makefile      Python package + dev entry points (venv/db/migrate
 Dockerfile, docker-compose.yml  local Postgres, migration, REST, MCP, worker and optional collector
 deploy/                       hosting guide, local credentials, runtime grants and smoke test
 requirements.lock             hashed Python 3.12 runtime dependencies including OpenTelemetry
-src/memoramum/                reference implementation, P5 (ADR-0007):
+src/memoramum/                core and hosted implementation (ADR-0007):
                               migrations/ = the doc 02 DDL verbatim (plus operational
                               tables); service.py = API core; rest.py / mcp_server.py = the
                               two facades (ADR-0005); scopes.py, events.py, policy.py,
@@ -35,6 +35,9 @@ src/memoramum/                reference implementation, P5 (ADR-0007):
                               port); erasure.py = the doc 06 §2 pipeline; observability.py =
                               the doc 07 §4 metrics (ADR-0008); worker.py and
                               telemetry.py = scheduled work and operational signals
+                              identity.py = issuer-bound access tokens
+                              model_provider.py and reembed.py = model calls and vector rebuild
+                              retention.py = scheduled minimization of working copies
 tests/                        integration tests against real Postgres, incl. the P1–P5 exit
                               criteria of doc 07 §6 (test_worked_scenario.py = the full
                               6-step scenario across Slack + GitLab; test_module_scenario.py
@@ -53,7 +56,7 @@ docs/
                               PII pipeline
   07-operations.md            components, consolidator jobs, reference stack, SLOs, rollout
   appendix-prior-art.md       survey of Letta, Mem0, Zep/Graphiti, LangMem, etc.
-  adr/000N-*.md               one-page records of the contested decisions (24 so far)
+  adr/000N-*.md               one-page records of the contested decisions (29 so far)
 ```
 
 Read `README.md` first, then docs in numeric order — each ends with a "Continue with"
