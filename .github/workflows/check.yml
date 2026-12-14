@@ -1,0 +1,45 @@
+name: Verify Memoramum
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROFILES: telemetry
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies and validate Compose
+        run: |
+          make venv setup
+          echo "OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318" > .env
+          docker compose config --quiet
+      - name: Build, probe and test against PostgreSQL
+        run: make check
+      - name: Check documentation links
+        run: |
+          for f in README.md AGENTS.md docs/*.md docs/adr/*.md deploy/*.md; do
+            CLAUDE_HOOK_CHECK_FILE="$f" .claude/hooks/check-markdown-links.py
+          done
+      - name: Show container state on failure
+        if: failure()
+        run: docker compose ps -a
+      - name: Shut down the runner stack
+        if: always()
+        run: make down
