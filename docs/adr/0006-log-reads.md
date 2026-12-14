@@ -4,7 +4,7 @@
 
 ## Decision
 
-Every delivery of memories into an agent's context — ambient context blocks and deliberate `memory_recall` results — emits a `READ` event in `memory_events` (one event per delivery, carrying the delivered memory-id list, principal pair, flow context, and query/focus).
+Every delivery of memories into an agent's context — ambient context blocks and deliberate `memory_recall` results — emits a `READ` event in `memory_events` (one event per delivery, carrying the delivered memory-id list, principal pair and structured flow metadata). Agent inventory and record inspections also emit `READ`. Query and focus text are excluded under [ADR-0024](0024-source-visibility.md).
 
 ## Alternative considered
 

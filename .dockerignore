@@ -1,0 +1,9 @@
+**
+!requirements.lock
+!pyproject.toml
+!README.md
+!src/
+!src/**
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/

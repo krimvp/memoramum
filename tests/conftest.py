@@ -5,18 +5,29 @@ dana, li, and the acme org."""
 from __future__ import annotations
 
 import os
+from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from memoramum.config import Settings
 from memoramum.db import make_pool, migrate
 from memoramum.principals import Flow, Principal
 from memoramum.service import MemoryService
 
-TEST_DB = os.environ.get(
+_DATABASE = os.environ.get(
     "MEMORAMUM_TEST_DATABASE_URL",
     "postgresql://memoramum:memoramum@127.0.0.1:5432/memoramum_test",
+)
+
+# Only the schema this process creates may be dropped. Keep public and
+# pre-provisioned extensions intact across runs, including concurrent CI jobs.
+_SCHEMA = f"test_{uuid4().hex}"
+_OPTIONS = conninfo_to_dict(_DATABASE).get("options", "")
+TEST_DB = make_conninfo(
+    _DATABASE, options=f"{_OPTIONS} -c search_path={_SCHEMA},extensions,public".strip()
 )
 
 SYSTEM = Principal("system:test")
@@ -35,12 +46,21 @@ MR_FLOW = Flow(surface="gitlab", container="mr/482",
 
 @pytest.fixture(scope="session")
 def pool():
-    with psycopg.connect(TEST_DB, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
-    migrate(TEST_DB)
-    pool = make_pool(TEST_DB)
-    yield pool
-    pool.close()
+    with psycopg.connect(TEST_DB, autocommit=True) as admin:
+        if not admin.info.dbname.endswith("_test"):
+            pytest.fail("MEMORAMUM_TEST_DATABASE_URL must select a dedicated *_test database")
+        schema = sql.Identifier(_SCHEMA)
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+        try:
+            assert admin.execute("SELECT current_schema()").fetchone()[0] == _SCHEMA
+            migrate(TEST_DB)
+            pool = make_pool(TEST_DB)
+            try:
+                yield pool
+            finally:
+                pool.close()
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
 
 
 @pytest.fixture(scope="session")

@@ -10,7 +10,7 @@ from conftest import ADMIN, DANA, DEPLOYS_FLOW, SAGE_FOR_DANA, SYSTEM
 import pytest
 
 from memoramum.consolidator import Consolidator
-from memoramum.principals import Flow, Principal
+from memoramum.principals import Principal
 from memoramum.service import AccessDenied
 
 ROOT = Principal("user:root")

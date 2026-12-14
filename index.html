@@ -137,7 +137,7 @@
                          └────────────────────────────────────────────┘</code></pre>
   <p>Design choices behind the shape: it is a <strong>standalone service</strong> so policy and
   audit are unbypassable — no agent embeds the storage layer (ADR-0005). Agents speak
-  <strong>MCP</strong>, and only MCP (seven tools: <code>memory_recall</code>, <code>memory_remember</code>,
+  <strong>MCP</strong>, and only MCP (seven verbs: <code>memory_recall</code>, <code>memory_remember</code>,
   <code>memory_reinforce</code>, <code>memory_forget</code>, <code>memory_promote</code>,
   <code>memory_status</code>, and dev-time <code>memory_observe</code> — plus
   <code>memory_confirm</code>, the closing half of every <em>ask</em>), launched per session
@@ -272,7 +272,7 @@
   <strong>Slack AI</strong>, layered allow/ask/deny policy from <strong>Claude Code</strong>.
   The novel part is the combination: provenance, scoped access, and governance as the spine
   rather than bolt-ons. See the
-  <a href="docs/appendix-prior-art.md">prior-art appendix</a> and the six
+  <a href="docs/appendix-prior-art.md">prior-art appendix</a> and the
   <a href="docs/adr/">ADRs</a> for the contested calls.</p>
 
   <footer>
@@ -283,9 +283,10 @@
     <a href="docs/04-agent-interface.md">04 agent interface</a> →
     <a href="docs/05-policy.md">05 policy</a> →
     <a href="docs/06-audit-privacy-security.md">06 audit, privacy &amp; security</a> →
-    <a href="docs/07-operations.md">07 operations</a></p>
+    <a href="docs/07-operations.md">07 operations</a> →
+    <a href="deploy/README.md">deploy the service</a></p>
     <p>Design documentation plus a reference implementation that follows the phased rollout
-    (currently P4, under <code>src/</code>). This page is a summary; the Markdown docs are
+    (currently P5, under <code>src/</code>). This page is a summary; the Markdown docs are
     normative.</p>
   </footer>
 </main>

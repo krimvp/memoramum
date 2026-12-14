@@ -39,6 +39,11 @@ from datetime import datetime, timezone
 from . import lifecycle, pii
 
 
+def lock_writes(cur) -> None:
+    """Exclude erasure until this source-dependent write commits."""
+    cur.execute("SELECT pg_advisory_xact_lock_shared(hashtext('memoramum/erasure'))")
+
+
 def derived_closure(cur, seed_memory_ids: set[str]) -> set[str]:
     """The seed memories plus everything transitively derived from them
     (reverse walk over memory→memory derivation edges, doc 02 §4)."""
@@ -56,6 +61,9 @@ def derived_closure(cur, seed_memory_ids: set[str]) -> set[str]:
 
 
 def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> dict:
+    # Writers take this lock in shared mode before touching source/pending
+    # rows. Erasure owns it exclusively from enumeration through attestation.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('memoramum/erasure'))")
     req = cur.execute(
         "INSERT INTO erasure_requests (subject, legal_basis, requested_by, note)"
         " VALUES (%s,%s,%s,%s) RETURNING id, created_at",
@@ -82,6 +90,19 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         (sorted(closure),),
     ).fetchall() if closure else []
 
+    # Pending and completed asks retain full candidate text outside memories.
+    # Scrub that copy too, and close unresolved asks so approval cannot
+    # resurrect an erased candidate. Match structured provenance, never text.
+    pending_scrubbed = cur.execute(
+        "UPDATE pending_actions SET payload='{}'::jsonb, ask_prompt='[erased]',"
+        " note=NULL, resolved_at=coalesce(resolved_at, now()), approved=coalesce(approved, false)"
+        " WHERE coalesce(payload->'subjects', '[]'::jsonb) ? %s"
+        " OR coalesce(payload->'source_episode_ids', '[]'::jsonb) ?| %s::text[]"
+        " OR coalesce(payload->'source_memory_ids', '[]'::jsonb) ?| %s::text[]"
+        " OR payload->>'memory_id' = ANY(%s::text[]) RETURNING id",
+        (subject, episode_ids, sorted(closure), sorted(closure)),
+    ).fetchall()
+
     # 2. Split consolidated derivatives: re-generate from surviving inputs.
     regenerated = []
     for row in rows:
@@ -102,7 +123,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         successor_id = svc.consolidated_insert(
             cur, principal, survivors, scope_id=row["scope_id"],
             content=winner["content"], kind=row["kind"], job="erasure-regenerate",
-            justification=f"re-generated from remaining sources after erasure of {subject}"
+            justification="re-generated from remaining sources after erasure"
                           " (doc 06 §2.2 step 2)",
             extra_activity={"erasure_request": request_id, "replaced": str(row["id"])},
         )
@@ -126,6 +147,10 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
             " AND (content <> '' OR content_embedding IS NOT NULL)",
             (sorted(closure) or None,),
         ).fetchone()["n"] if closure else 0,
+        "residual_justifications": cur.execute(
+            "SELECT count(*) AS n FROM memory_provenance WHERE memory_id=ANY(%s::uuid[])"
+            " AND justification <> ''", (sorted(closure),),
+        ).fetchone()["n"],
         "live_about_subject": cur.execute(
             "SELECT count(*) AS n FROM memories WHERE %s = ANY(subject_ids)"
             " AND status IN ('staged','active','invariant')",
@@ -144,6 +169,7 @@ def run(svc, cur, *, principal, subject: str, legal_basis: str, note: str) -> di
         "memories_tombstoned": sorted(closure),
         "episodes_scrubbed": len(episodes_scrubbed),
         "pii_tokens_dropped": tokens_dropped,
+        "pending_actions_scrubbed": len(pending_scrubbed),
         "regenerated": regenerated,
         "checks": checks,
         "verified": all(v == 0 for v in checks.values()),

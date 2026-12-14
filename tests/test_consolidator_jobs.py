@@ -11,7 +11,7 @@ import pytest
 
 from memoramum.config import Settings
 from memoramum.consolidator import Consolidator, ReflectionCandidate
-from memoramum.principals import Flow, Principal
+from memoramum.principals import Flow
 from memoramum.service import MemoryService
 
 WORKSPACE = "workspace/TJOBS"

@@ -1,14 +1,159 @@
-# Dev database (ADR-0004 reference stack: one Postgres 16 + pgvector).
+x-app: &app
+  image: memoramum:local
+  pull_policy: never
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+x-settings: &settings
+  MEMORAMUM_ENV: production
+  MEMORAMUM_ORG_SCOPE: ${MEMORAMUM_ORG_SCOPE:-org:acme}
+  MEMORAMUM_DATABASE_URL_FILE: /run/secrets/database-url
+  MEMORAMUM_ATTESTATION_KEY_FILE: /run/secrets/attestation-key
+
+x-runtime-settings: &runtime-settings
+  <<: *settings
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
+x-running: &running
+  <<: *app
+  restart: unless-stopped
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+
+x-runtime-secrets: &runtime-secrets
+  - source: app-database-url
+    target: database-url
+  - attestation-key
+
+x-healthcheck: &healthcheck
+  interval: 10s
+  timeout: 4s
+  retries: 5
+  start_period: 10s
+
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.1-pg16-bookworm
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: memoramum
-      POSTGRES_PASSWORD: memoramum
-      POSTGRES_DB: memoramum
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${MEMORAMUM_POSTGRES_PORT:-5432}:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata-v2:/var/lib/postgresql/data
+      - ./deploy/init-postgres.sh:/docker-entrypoint-initdb.d/10-memoramum.sh:ro
+    secrets:
+      - postgres-password
+      - migration-database-url
+      - app-database-url
+      - test-database-url
+    healthcheck:
+      <<: *healthcheck
+      # Test TCP so the temporary server used to initialize the database cannot pass.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+
+  migrate:
+    <<: *app
+    build: .
+    command: ["sh", "-ec", "memoramum-migrate && python /etc/memoramum/grant-runtime.py"]
+    environment: *settings
+    volumes:
+      - ./deploy/grant-runtime.py:/etc/memoramum/grant-runtime.py:ro
+    secrets:
+      - source: migration-database-url
+        target: database-url
+      - attestation-key
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *running
+    command: ["memoramum-api"]
+    environment:
+      <<: *runtime-settings
+      MEMORAMUM_API_HOST: 0.0.0.0
+      MEMORAMUM_API_TOKENS_FILE: /run/secrets/api-tokens
+      MEMORAMUM_DELEGATIONS: ${MEMORAMUM_DELEGATIONS:-}
+      OTEL_SERVICE_NAME: memoramum-api
+    ports:
+      - "127.0.0.1:${MEMORAMUM_API_PORT:-8385}:8385"
+    secrets:
+      - source: app-database-url
+        target: database-url
+      - attestation-key
+      - api-tokens
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8385/readyz', timeout=2).close()"]
+
+  mcp:
+    <<: *running
+    command: ["memoramum-mcp"]
+    environment:
+      <<: *runtime-settings
+      MEMORAMUM_MCP_TRANSPORT: http
+      MEMORAMUM_MCP_HOST: 0.0.0.0
+      MEMORAMUM_API_TOKENS_FILE: /run/secrets/mcp-tokens
+      MEMORAMUM_DELEGATIONS: ${MEMORAMUM_DELEGATIONS:-}
+      MEMORAMUM_MCP_ALLOWED_HOSTS: ${MEMORAMUM_MCP_ALLOWED_HOSTS:-127.0.0.1:*,localhost:*}
+      OTEL_SERVICE_NAME: memoramum-mcp
+    ports:
+      - "127.0.0.1:${MEMORAMUM_MCP_PORT:-8386}:8386"
+    secrets:
+      - source: app-database-url
+        target: database-url
+      - attestation-key
+      - mcp-tokens
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8386/readyz', timeout=2).close()"]
+
+  worker:
+    <<: *running
+    command: ["memoramum-worker"]
+    stop_grace_period: 60s
+    environment:
+      <<: *runtime-settings
+      MEMORAMUM_EXTRACT_INTERVAL_SECONDS: ${MEMORAMUM_EXTRACT_INTERVAL_SECONDS:-60}
+      MEMORAMUM_CONSOLIDATE_INTERVAL_SECONDS: ${MEMORAMUM_CONSOLIDATE_INTERVAL_SECONDS:-86400}
+      OTEL_SERVICE_NAME: memoramum-worker
+    secrets: *runtime-secrets
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.146.0
+    profiles: [telemetry]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector.yml:/etc/otelcol/config.yaml:ro
+    restart: unless-stopped
+
+secrets:
+  postgres-password:
+    file: ./.local-secrets/postgres-password
+  migration-database-url:
+    file: ./.local-secrets/migration-database-url
+  app-database-url:
+    file: ./.local-secrets/app-database-url
+  test-database-url:
+    file: ./.local-secrets/test-database-url
+  attestation-key:
+    file: ./.local-secrets/attestation-key
+  api-tokens:
+    file: ./.local-secrets/api-tokens
+  mcp-tokens:
+    file: ./.local-secrets/mcp-tokens
+
 volumes:
-  pgdata:
+  pgdata-v2:

@@ -37,6 +37,9 @@ _LEG_LIMIT = 50
 # HNSW walk stops at ef_search candidates however few survive the filter.
 _ITERATIVE_SCAN_SINCE = (0, 8, 0)
 _iterative_scan: bool | None = None
+UNEXPIRED = "(m.expires_at IS NULL OR m.expires_at > now())"
+NOT_QUARANTINED = ("NOT EXISTS (SELECT 1 FROM quarantine_items qi"
+                   " WHERE qi.memory_id = m.id AND qi.resolved_at IS NULL)")
 
 
 def _candidate_filters(
@@ -57,12 +60,12 @@ def _candidate_filters(
     # Quarantined lineage is excluded from ALL retrieval pending review
     # (doc 06 §3) — an exclusion joined at read time, not a status: the
     # doc 02 status enum stays what it is.
-    where.append("NOT EXISTS (SELECT 1 FROM quarantine_items qi"
-                 " WHERE qi.memory_id = m.id AND qi.resolved_at IS NULL)")
+    where.append(NOT_QUARANTINED)
     if as_of is None:
         where.append("m.status = ANY(%s)")
         params.append(statuses)
         where.append("m.invalid_at IS NULL")
+        where.append(UNEXPIRED)
     else:
         # Historical belief query (audit-gated upstream): recorded by then,
         # and no lifecycle-ending event — supersession, deprecation,

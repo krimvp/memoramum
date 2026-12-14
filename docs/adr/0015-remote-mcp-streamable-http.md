@@ -2,6 +2,8 @@
 
 **Status:** accepted · **Context docs:** [04](../04-agent-interface.md), [07 §1](../07-operations.md)
 
+[ADR-0020](0020-fail-closed-hosted-authentication.md) updates the production HTTP delegation and Host validation described below.
+
 ## Decision
 
 The MCP facade runs the one doc 04 §1 tool registry over **two transports**: **stdio** — one process per session context, the principal pair and flow injected by the launching surface integration's environment ([ADR-0005](0005-standalone-service-mcp.md), [ADR-0012](0012-dev-time-agent-surface.md)) — and **streamable HTTP**, served centrally beside the REST facade, so harnesses connect to the deployed service instead of spawning anything near the agent. Remote callers authenticate with the **same principal-bound bearer tokens as REST** ([ADR-0014](0014-bearer-token-rest-auth.md); one `MEMORAMUM_API_TOKENS` for both facades): the token names the actor, refused at the door (HTTP 401) before any JSON-RPC processing; `on_behalf_of` and the flow context ride per-request `X-Memoramum-*` headers set by the connecting harness — the same trust stdio extends to the launcher's environment variables. The endpoint is stateless: any replica serves any call. With no tokens configured, the dev-mode header shim applies and the CLI refuses to bind beyond loopback, exactly as REST. Either way, **MCP is the only agent-facing surface** — REST stays platform/admin (doc 04 §5).

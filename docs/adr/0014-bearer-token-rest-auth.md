@@ -2,6 +2,8 @@
 
 **Status:** accepted · **Context docs:** [04 §5](../04-agent-interface.md), [06 §1](../06-audit-privacy-security.md), [07 §1](../07-operations.md)
 
+[ADR-0020](0020-fail-closed-hosted-authentication.md) updates the production HTTP delegation and development shim described below.
+
 ## Decision
 
 REST callers authenticate with **static bearer tokens, each bound to exactly one principal**, injected as deployment configuration (`MEMORAMUM_API_TOKENS`, comma-separated `principal=token` entries). The token — not a caller-asserted header — names the `actor` of every call: a missing or unknown token is `401`, and a request that asserts a different actor (header, or the `/v1/context-block` body principal) than the one its token is bound to is `403`. `on_behalf_of` stays caller-asserted — delegation is the same trust the design already extends to the surface integration that launches the MCP server with the principal pair in its environment ([ADR-0005](0005-standalone-service-mcp.md), [ADR-0012](0012-dev-time-agent-surface.md)). Exceptions: `/healthz` is unauthenticated, and with **no tokens configured** the facade runs the header-asserted dev-mode shim — which the CLI entry point refuses to expose beyond loopback.

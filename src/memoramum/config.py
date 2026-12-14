@@ -3,29 +3,103 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from .principals import validate_principal
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
+
+from .principals import PrincipalError, validate_http_principal
+
+
+DEFAULT_DATABASE_URL = "postgresql://memoramum:memoramum@127.0.0.1:5432/memoramum"
+DEFAULT_ATTESTATION_KEY = "dev-attestation-key"
+MIN_SECRET_LENGTH = 32
+_PRODUCTION_SECRET = re.compile(rf"[A-Za-z0-9._~+/-]{{{MIN_SECRET_LENGTH},}}=*")
+_HOST = re.compile(r"(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(?::(?:[0-9]{1,5}|\*))?")
+
+
+def valid_http_host(value: str, *, wildcard_port: bool = False) -> bool:
+    return bool(_HOST.fullmatch(value)) and (wildcard_port or "*" not in value)
+
+
+def _secret(name: str, default: str = "", *, allow_empty: bool = False) -> str:
+    value = os.environ.get(name)
+    filename = os.environ.get(f"{name}_FILE")
+    if filename is not None:
+        if value is not None:
+            raise ValueError(f"set only one of {name} and {name}_FILE")
+        try:
+            value = Path(filename).read_text(encoding="utf-8").rstrip("\r\n")
+        except (OSError, ValueError):
+            raise ValueError(f"could not read {name}_FILE") from None
+        if not value.strip():
+            raise ValueError(f"{name}_FILE must contain a value")
+    if value is None:
+        return default
+    if not allow_empty and not value.strip():
+        raise ValueError(f"{name} must contain a value")
+    return value
+
+
+def _pairs(spec: str, name: str) -> tuple[tuple[str, str], ...]:
+    if not spec.strip():
+        return ()
+    pairs: list[tuple[str, str]] = []
+    for index, entry in enumerate(spec.split(","), start=1):
+        principal, sep, value = entry.partition("=")
+        if not sep or not principal.strip() or not value.strip():
+            raise ValueError(f"malformed entry {index} in {name}")
+        pairs.append((principal.strip(), value.strip()))
+    return tuple(pairs)
+
+
+def _valid_credential(credential: str) -> bool:
+    # Development historically accepts interior equals (e.g. abc=def).
+    return bool(credential) and all(33 <= ord(ch) <= 126 and ch != "," for ch in credential)
+
+
+def _validate_api_tokens(api_tokens: tuple[tuple[str, str], ...]) -> None:
+    tokens = set()
+    for principal, token in api_tokens:
+        try:
+            validate_http_principal(principal)
+        except PrincipalError:
+            raise ValueError("MEMORAMUM_API_TOKENS contains an invalid principal") from None
+        if not isinstance(token, str) or not _valid_credential(token):
+            raise ValueError("MEMORAMUM_API_TOKENS contains an invalid bearer token")
+        if token in tokens:
+            raise ValueError("MEMORAMUM_API_TOKENS contains a duplicate bearer token")
+        tokens.add(token)
 
 
 def parse_api_tokens(spec: str) -> tuple[tuple[str, str], ...]:
-    """Parse MEMORAMUM_API_TOKENS: comma-separated `principal=token`
-    entries (ADR-0014), e.g. 'user:admin=S3CRET,system:ingest=OTHER'.
-    Tokens therefore cannot contain a comma. Empty spec = no tokens =
-    the REST facade's unauthenticated dev mode."""
-    pairs: list[tuple[str, str]] = []
-    for entry in spec.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        principal, sep, token = entry.partition("=")
-        if not sep or not token.strip():
-            raise ValueError(
-                f"MEMORAMUM_API_TOKENS entry {entry!r}: expected 'principal=token'"
-            )
-        pairs.append((validate_principal(principal.strip()), token.strip()))
-    return tuple(pairs)
+    """Parse a comma-separated list of `principal=token` entries (ADR-0014)."""
+    pairs = _pairs(spec, "MEMORAMUM_API_TOKENS")
+    _validate_api_tokens(pairs)
+    return pairs
+
+
+def _validate_delegations(delegations: frozenset[tuple[str, str]]) -> None:
+    for actor, user in delegations:
+        try:
+            validate_http_principal(actor)
+            validate_http_principal(user)
+        except PrincipalError:
+            raise ValueError("MEMORAMUM_DELEGATIONS contains an invalid principal") from None
+        if not actor.startswith("agent:") or not user.startswith("user:"):
+            raise ValueError("MEMORAMUM_DELEGATIONS requires 'agent:<id>=user:<id>' entries")
+        if "*" in actor or "*" in user:
+            raise ValueError("MEMORAMUM_DELEGATIONS requires exact principals")
+
+
+def parse_delegations(spec: str) -> frozenset[tuple[str, str]]:
+    """Parse a comma-separated list of exact `agent=user` delegation grants."""
+    pairs = frozenset(_pairs(spec, "MEMORAMUM_DELEGATIONS"))
+    _validate_delegations(pairs)
+    return pairs
 
 
 def resolve_bearer_actor(
@@ -42,25 +116,23 @@ def resolve_bearer_actor(
     if authorization:
         scheme, _, rest = authorization.partition(" ")
         if scheme.lower() == "bearer":
-            credential = rest.strip()
-    if not credential:
-        raise LookupError("bearer token required")
+            credential = rest.strip(" \t")
+    if not _valid_credential(credential):
+        raise LookupError("valid bearer token required")
     actor = None
     for principal, token in api_tokens:      # constant-shape scan, no early exit
         if secrets.compare_digest(credential, token):
             actor = principal
     if actor is None:
-        raise LookupError("unknown bearer token")
+        raise LookupError("valid bearer token required")
     return actor
 
 
 @dataclass(frozen=True)
 class Settings:
     database_url: str = field(
-        default_factory=lambda: os.environ.get(
-            "MEMORAMUM_DATABASE_URL",
-            "postgresql://memoramum:memoramum@127.0.0.1:5432/memoramum",
-        )
+        default_factory=lambda: _secret("MEMORAMUM_DATABASE_URL", DEFAULT_DATABASE_URL),
+        repr=False,
     )
     org_scope_id: str = field(
         default_factory=lambda: os.environ.get("MEMORAMUM_ORG_SCOPE", "org:acme")
@@ -77,10 +149,9 @@ class Settings:
     # PII analyzer (doc 06 §4): 'regex' (deterministic pattern stand-in for
     # a Presidio-class model — same seam) or 'none' (scanning off).
     pii_analyzer: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_PII", "regex"))
-    # Background extraction (doc 07 §1): 'marker' (deterministic dev
-    # stand-in — standing statements flagged by their author) or 'none'
-    # (extraction off). A model extractor slots in behind the same seam.
-    extractor: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_EXTRACTOR", "marker"))
+    # Background extraction (doc 07 §1): 'marker' is the development
+    # default, while production defaults to 'none' (extraction off).
+    extractor: str | None = field(default_factory=lambda: os.environ.get("MEMORAMUM_EXTRACTOR"))
     # Reflection/summarization (doc 07 §2): 'none' (off — reflection is
     # LLM-shaped work, like the judge) or 'theme' (deterministic dev
     # stand-in clustering episodic memories by categories + subjects).
@@ -109,19 +180,14 @@ class Settings:
     # bounded — membership authored directly in the service can't go stale.
     membership_staleness_bound_seconds: int = 300
 
-    # REST bearer tokens, each bound to one principal (ADR-0014). Empty =
-    # the dev-mode header shim; the CLI then refuses non-loopback binds.
-    api_tokens: tuple = field(
-        default_factory=lambda: parse_api_tokens(os.environ.get("MEMORAMUM_API_TOKENS", ""))
+    # HTTP bearer tokens, each bound to one principal (ADR-0014).
+    api_tokens: tuple[tuple[str, str], ...] = field(
+        default_factory=lambda: parse_api_tokens(_secret("MEMORAMUM_API_TOKENS", allow_empty=True)),
+        repr=False,
     )
 
-    # Host allowlist for the remote MCP endpoint (ADR-0015). Non-empty:
-    # DNS-rebinding protection validates Host against it (entries may end
-    # ':*' for any port). Empty with tokens configured: protection off —
-    # bearer auth already fences browser-originated calls, and the public
-    # hostname is the deployment's business. Empty without tokens: the
-    # SDK's loopback-only default guards the dev-mode shim.
-    mcp_allowed_hosts: tuple = field(
+    # Remote MCP Host allowlist (ADR-0020), required in production.
+    mcp_allowed_hosts: tuple[str, ...] = field(
         default_factory=lambda: tuple(
             h.strip()
             for h in os.environ.get("MEMORAMUM_MCP_ALLOWED_HOSTS", "").split(",")
@@ -130,9 +196,10 @@ class Settings:
     )
 
     # Erasure attestations (doc 06 §2.2 step 5) are HMAC-signed with this
-    # key; a real deployment injects one (MEMORAMUM_ATTESTATION_KEY).
+    # key. Production requires a distinct deployment secret.
     attestation_key: str = field(
-        default_factory=lambda: os.environ.get("MEMORAMUM_ATTESTATION_KEY", "dev-attestation-key")
+        default_factory=lambda: _secret("MEMORAMUM_ATTESTATION_KEY", DEFAULT_ATTESTATION_KEY),
+        repr=False,
     )
 
     # Status-promotion rule, doc 03 §4 defaults (global; the doc's
@@ -203,6 +270,58 @@ class Settings:
     hash_chain_families: frozenset = frozenset({"subject"})
     # Context-block budget is in tokens; we approximate tokens as chars/4.
     chars_per_token: int = 4
+
+    environment: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_ENV", "development"))
+    delegations: frozenset[tuple[str, str]] = field(
+        default_factory=lambda: parse_delegations(os.environ.get("MEMORAMUM_DELEGATIONS", ""))
+    )
+
+    def __post_init__(self) -> None:
+        if self.environment not in ("development", "production"):
+            raise ValueError("MEMORAMUM_ENV must be 'development' or 'production'")
+        if self.extractor is None:
+            object.__setattr__(self, "extractor", "none" if self.is_production else "marker")
+        _validate_api_tokens(self.api_tokens)
+        _validate_delegations(self.delegations)
+        if any(not valid_http_host(host, wildcard_port=True) for host in self.mcp_allowed_hosts):
+            raise ValueError("MEMORAMUM_MCP_ALLOWED_HOSTS requires exact hosts with optional ports")
+        if self.is_production:
+            for value, forbidden, name in (
+                (self.embedder, "hash", "MEMORAMUM_EMBEDDER"),
+                (self.judge, "overlap", "MEMORAMUM_JUDGE"),
+                (self.pii_analyzer, "none", "MEMORAMUM_PII"),
+                (self.extractor, "marker", "MEMORAMUM_EXTRACTOR"),
+                (self.reflector, "theme", "MEMORAMUM_REFLECTOR"),
+            ):
+                if value == forbidden:
+                    raise ValueError(f"production does not allow {name}={forbidden}")
+            if not self.database_url.strip() or self.database_url == DEFAULT_DATABASE_URL:
+                raise ValueError("production requires an explicit MEMORAMUM_DATABASE_URL")
+            try:
+                conninfo_to_dict(self.database_url)
+            except (ProgrammingError, ValueError):
+                raise ValueError("invalid MEMORAMUM_DATABASE_URL") from None
+            if not _PRODUCTION_SECRET.fullmatch(self.attestation_key):
+                raise ValueError("production requires a MEMORAMUM_ATTESTATION_KEY of at least "
+                                 "32 bearer-safe characters")
+            for _, token in self.api_tokens:
+                if not _PRODUCTION_SECRET.fullmatch(token):
+                    raise ValueError("production requires API tokens of at least 32 bearer-safe characters")
+                if token == self.attestation_key:
+                    raise ValueError("the attestation key must be distinct from all API tokens")
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment == "production"
+
+    def validate_http(self, *, mcp: bool = False) -> None:
+        if self.is_production:
+            if not self.api_tokens:
+                raise ValueError("production HTTP requires MEMORAMUM_API_TOKENS")
+            if mcp and any(not actor.startswith("agent:") for actor, _ in self.api_tokens):
+                raise ValueError("production HTTP MCP accepts only agent principals")
+            if mcp and not self.mcp_allowed_hosts:
+                raise ValueError("production HTTP MCP requires MEMORAMUM_MCP_ALLOWED_HOSTS")
 
 
 def settings_from_env() -> Settings:

@@ -35,12 +35,15 @@ signed attestations (doc 06 §2, erasure.py).
 
 from __future__ import annotations
 
+import html
 import json
 import uuid
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import erasure, events, lifecycle, observability, pii, policy, retrieval, scopes
+from . import erasure, events, lifecycle, observability, pii, policy, retrieval, scopes, source_access
 from .policy import PolicyUnavailable  # noqa: F401  (kept importable from here)
 from .config import Settings
 from .embedding import make_embedder
@@ -77,7 +80,9 @@ class MemoryService:
 
     def create_scope(self, principal: Principal, **kw) -> dict:
         with self.pool.connection() as conn:
-            return _plain(scopes.create_scope(conn.cursor(), **kw))
+            cur = conn.cursor()
+            self._require_platform_admin(cur, principal)
+            return _plain(scopes.create_scope(cur, **kw))
 
     def set_relation(
         self, principal: Principal, scope_id: str, relation: str, target: str, *, remove: bool = False
@@ -85,6 +90,7 @@ class MemoryService:
         """Enrollment and membership sync; every change is evented."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
+            self._require_platform_admin(cur, principal)
             if scopes.get_scope(cur, scope_id) is None:
                 raise NotFound(f"scope {scope_id!r} not found")
             if remove:
@@ -163,14 +169,18 @@ class MemoryService:
             cur = conn.cursor()
             if scopes.get_scope(cur, scope_id) is None:
                 raise NotFound(f"scope {scope_id!r} not found")
-            # Dev-time episode registration (memory_observe, ADR-0012) is
-            # self-reported: an agent may only register episodes in a scope it
-            # may write to. Platform ingestion (system) and user directives
-            # (user) keep their existing reach.
-            if principal.kind == "agent" and not scopes.writable(cur, principal, scope_id):
-                raise AccessDenied(
-                    f"{principal.actor} is not enrolled as a writer in {scope_id}"
-                )
+            if principal.kind == "agent":
+                if source_kind != "dev_observation":
+                    raise AccessDenied("agents may only register dev-time observations")
+                if not scopes.writable(cur, principal, scope_id):
+                    raise AccessDenied(
+                        f"{principal.actor} is not enrolled as a writer in {scope_id}"
+                    )
+                if policy.frozen(cur, principal.actor):
+                    raise AccessDenied(f"{principal.actor} is write-frozen")
+                author = principal.effective_user
+            else:
+                self._require_platform_admin(cur, principal)
             row = cur.execute(
                 "INSERT INTO episodes (scope_id, source_kind, external_ref, content, author, occurred_at)"
                 " VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
@@ -188,6 +198,7 @@ class MemoryService:
         source_episode_ids: list[str] | None = None,
         source_memory_ids: list[str] | None = None,
         valid_at: datetime | None = None, sensitivity: str = "internal",
+        _connection=None,
     ) -> dict:
         """The write pipeline (doc 05 §2): classify → evaluate layers →
         emit POLICY_DECISION → enact. The response is the policy verdict,
@@ -201,11 +212,14 @@ class MemoryService:
         if not flow.container:
             raise ValueError("flow.container is required: writes route to the source scope")
 
-        with self.pool.connection() as conn:
+        connection = self.pool.connection() if _connection is None else nullcontext(_connection)
+        with connection as conn:
             cur = conn.cursor()
+            erasure.lock_writes(cur)
             source_scope = scopes.get_scope(cur, flow.container)
             if source_scope is None:
                 raise NotFound(f"scope {flow.container!r} not found")
+            flow = self._flow_surface(cur, flow)
 
             # Classify (doc 05 §2): the PII scan enriches the categories the
             # policy matches on — detected credentials trip the org secrets
@@ -224,7 +238,8 @@ class MemoryService:
                 surface=flow.surface, scope_class=source_scope["trust_class"],
             ))
 
-            frozen = verdict.decision != "deny" and policy.frozen(cur, principal.actor)
+            frozen = (principal.kind == "agent" and verdict.decision != "deny"
+                      and policy.frozen(cur, principal.actor))
 
             # Routing (doc 05 §1): policy, not the agent, decides where the
             # write lands; the requested scope is only ever narrowed.
@@ -255,7 +270,8 @@ class MemoryService:
                          "layer_verdicts": verdict.layer_verdicts, "kind": kind,
                          "origin_kind": origin_kind, "categories": categories,
                          "subjects": subjects, "participants": list(flow.participants),
-                         "surface": flow.surface, "route": verdict.route_scope},
+                         "surface": flow.surface, "scope_class": source_scope["trust_class"],
+                         "route": verdict.route_scope},
             )
 
             if verdict.decision == "deny":
@@ -279,7 +295,10 @@ class MemoryService:
                         "valid_at": valid_at.isoformat() if valid_at else None,
                         "sensitivity": sensitivity,
                         "surface": flow.surface, "container": flow.container,
+                        "participants": list(flow.participants),
+                        "project": flow.project, "touched_paths": list(flow.touched_paths),
                         "session_id": flow.session_id, "target_scope": target_scope,
+                        "route_scope": verdict.route_scope,
                         "ttl_days": verdict.ttl_days,
                         "sensitivity_floor": verdict.sensitivity_floor,
                         "rule_id": verdict.rule_id,
@@ -316,6 +335,8 @@ class MemoryService:
         approves a pending `ask` (then `confirmed_by` carries the human and
         the memory earns `active` through an explicit confirmation)."""
         episode_ids = list(source_episode_ids)
+        source_scopes = {row["id"] for row in scopes.ancestors(cur, flow.container)}
+        episode_scopes = source_scopes
         if not episode_ids and origin_kind == "explicit_user_ask":
             # The ask is the episode (doc 03 §2): keep the provenance
             # chain unbroken even when the surface registered nothing.
@@ -326,32 +347,50 @@ class MemoryService:
                 (target_scope, json.dumps({"session": flow.session_id}), content, who),
             ).fetchone()
             episode_ids = [str(ep["id"])]
-        for eid in episode_ids:
+            episode_scopes = source_scopes | {target_scope}
+        for eid in sorted(set(episode_ids)):
             ep = cur.execute("SELECT scope_id FROM episodes WHERE id=%s", (eid,)).fetchone()
             if ep is None:
                 raise NotFound(f"episode {eid!r} not found")
-            if not scopes.readable(cur, principal, ep["scope_id"]):
-                raise AccessDenied(f"source episode {eid} is not visible to {principal.actor}")
+            if ep["scope_id"] not in episode_scopes or not self._readable_scope(
+                cur, principal, ep["scope_id"],
+            ):
+                raise AccessDenied(f"source episode {eid} is outside the accessible flow scopes")
         source_memories = []
-        for smid in source_memory_ids or []:
-            src = cur.execute("SELECT * FROM memories WHERE id=%s", (smid,)).fetchone()
-            if src is None:
-                raise NotFound(f"source memory {smid!r} not found")
-            if not scopes.readable(cur, principal, src["scope_id"]):
-                raise AccessDenied(f"source memory {smid} is not visible to {principal.actor}")
+        for smid in sorted(set(source_memory_ids or [])):
+            src = self._get_readable_memory(cur, principal, smid, flow=flow)
+            if src["status"] == "tombstoned":
+                raise AccessDenied(f"source memory {smid} has been erased")
+            if src["scope_id"] not in source_scopes or not self._readable_scope(
+                cur, principal, src["scope_id"],
+            ):
+                raise AccessDenied(f"source memory {smid} is outside the accessible flow scopes")
             source_memories.append(src)
 
         status = lifecycle.entry_status(origin_kind, verdict.decision,
                                         [m["status"] for m in source_memories])
         chain = scopes.resolve_chain(cur, principal, flow)
-        if target_scope not in chain:
+        if target_scope not in chain and scopes.readable(cur, principal, target_scope):
             # Routed writes (subject scopes) join the dedup/contradiction
             # checks even when the flow chain would not have looked there.
             chain = [target_scope] + chain
 
         # Re-observation before insertion (doc 03 §4): a duplicate of an
         # existing memory reinforces it instead of piling on a copy.
-        dup = lifecycle.find_duplicate(cur, chain, content)
+        # Matches disclose IDs and can mutate existing memories. A writer
+        # must still be able to read the evidence and write the matched scope.
+        if principal.kind == "system":
+            gates = policy.CONTRADICTION_NEIGHBORS
+        else:
+            chain, rp, _ = self._degraded_read(cur, principal, flow, chain)
+            chain = [sid for sid in chain if scopes.writable(cur, principal, sid)]
+            gates = rp.candidate_filter(self.settings.default_trust_floor)
+            if not rp.include_staged:
+                gates = (f"({gates[0]}) AND m.status <> 'staged'", gates[1])
+        where, params = self._source_filter(cur, principal, chain, gates)
+        dup = lifecycle.find_duplicate(
+            cur, chain, content, read_filter=(f"({where}) AND {retrieval.NOT_QUARANTINED}", params),
+        )
         if dup is not None:
             return self._reobserve(
                 cur, principal, flow, dup, origin_kind=origin_kind,
@@ -366,7 +405,7 @@ class MemoryService:
         embedding = self.embedder.embed(content)
         # A consolidated successor does not contradict what it derives from.
         contradicted = self._find_contradiction(
-            cur, chain, content, embedding,
+            cur, chain, content, embedding, read_filter=(where, params),
             exclude_ids={str(m["id"]) for m in source_memories},
         )
 
@@ -417,7 +456,7 @@ class MemoryService:
             (memory_id, origin_kind, principal.actor, principal.on_behalf_of,
              json.dumps(activity), justification),
         )
-        for eid in episode_ids:
+        for eid in dict.fromkeys(episode_ids):
             cur.execute(
                 "INSERT INTO memory_derivations (memory_id, source_type, source_id)"
                 " VALUES (%s,'episode',%s)",
@@ -436,6 +475,11 @@ class MemoryService:
                 (memory_id, src["id"]),
             )
 
+        source_access.inherit(
+            cur, memory_id, episodes=episode_ids, parents=[m["id"] for m in source_memories],
+            share_convention=(flow.surface == "ide" and verdict.route_scope == "module"
+                              and "codebase_convention" in categories and target_scope != flow.container),
+        )
         propose_details = {"origin_kind": origin_kind, "entered_status": status,
                            "rule_id": verdict.rule_id}
         response = {"decision": verdict.decision, "memory_id": memory_id, "status": status,
@@ -501,7 +545,9 @@ class MemoryService:
             raise ValueError(f"unknown signal {signal!r} (expected one of {lifecycle.AGENT_SIGNALS})")
         with self.pool.connection() as conn:
             cur = conn.cursor()
-            mem = self._get_readable_memory(cur, principal, memory_id)
+            if principal.kind == "agent" and policy.frozen(cur, principal.actor):
+                raise AccessDenied(f"{principal.actor} is write-frozen")
+            mem = self._get_readable_memory(cur, principal, memory_id, for_update=True)
             if mem["status"] not in ("staged", "active", "invariant"):
                 raise ValueError(f"cannot reinforce a {mem['status']} memory")
             lifecycle.reinforce(cur, self.settings, principal, mem, signal,
@@ -525,8 +571,10 @@ class MemoryService:
         promotion gates of doc 05 §3 — almost always returns `ask`."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
-            mem = self._get_readable_memory(cur, principal, memory_id)
-            if mem["status"] not in ("staged", "active", "invariant"):
+            erasure.lock_writes(cur)
+            frozen = principal.kind == "agent" and policy.frozen(cur, principal.actor)
+            mem = self._get_readable_memory(cur, principal, memory_id, for_update=True)
+            if mem["status"] not in ("staged", "active", "invariant") or mem["invalid_at"]:
                 raise ValueError(f"cannot promote a {mem['status']} memory")
             source = scopes.get_scope(cur, mem["scope_id"])
             target = scopes.get_scope(cur, target_scope)
@@ -536,26 +584,12 @@ class MemoryService:
                 raise ValueError("the memory already lives in that scope")
 
             crossing = policy.crossing(cur, source, target)
-            prov = cur.execute(
-                "SELECT origin_kind FROM memory_provenance WHERE memory_id=%s", (memory_id,)
-            ).fetchone()
-            layers = policy.load_layers_for_write(
-                cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
-                surface=flow.surface or source["surface"], subjects=mem["subject_ids"],
-            )
-            gate = policy.promotion_gate(layers, crossing=crossing,
-                                         source_trust_class=source["trust_class"])
-            # …plus the write-into-destination evaluation (doc 05 §3).
-            write_verdict = policy.evaluate(layers, policy.Candidate(
-                kind=mem["kind"], categories=tuple(mem["categories"]),
-                origin_kind=prov["origin_kind"] if prov else "llm_inferred",
-                subjects=tuple(mem["subject_ids"]), participants=tuple(flow.participants),
-                surface=target["surface"], scope_class=target["trust_class"],
-            ))
+            gate, write_verdict = self._promotion_rules(cur, principal, mem, source, target,
+                                                        crossing, flow)
             decision, rule_id, reason = policy.promotion_verdict(
                 gate, write_verdict, actor=principal.actor, target_scope=target_scope,
                 writable=scopes.writable(cur, principal, target_scope),
-                frozen_=policy.frozen(cur, principal.actor),
+                frozen_=frozen,
             )
 
             decision_event = self._event(
@@ -580,7 +614,8 @@ class MemoryService:
                     " policy_decision_id, rule_id)"
                     " VALUES ('promote',%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                     (json.dumps({"memory_id": memory_id, "target_scope": target_scope,
-                                 "justification": justification}),
+                                 "justification": justification, "surface": flow.surface,
+                                 "participants": list(flow.participants)}),
                      principal.actor, principal.on_behalf_of, mem["scope_id"], target_scope,
                      gate.confirmer or "scope_member", prompt,
                      str(decision_event["event_id"]), rule_id),
@@ -603,8 +638,9 @@ class MemoryService:
         answer it relays, and the CONFIRM/REJECT event is the human's."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
+            erasure.lock_writes(cur)
             p = cur.execute(
-                "SELECT * FROM pending_actions WHERE id=%s", (pending_id,)
+                "SELECT * FROM pending_actions WHERE id=%s FOR UPDATE", (pending_id,)
             ).fetchone()
             if p is None:
                 raise NotFound(f"pending action {pending_id!r} not found")
@@ -618,8 +654,8 @@ class MemoryService:
                 raise AccessDenied(refusal)
             cur.execute(
                 "UPDATE pending_actions SET resolved_at=now(), approved=%s, resolved_by=%s,"
-                " note=%s WHERE id=%s",
-                (approved, human, note, pending_id),
+                " note=NULL, payload='{}'::jsonb, ask_prompt='[resolved]' WHERE id=%s",
+                (approved, human, pending_id),
             )
             payload = p["payload"]
             if not approved:
@@ -635,9 +671,15 @@ class MemoryService:
                         "action": p["action"], "memory_id": None, "status": None}
 
             requester = Principal(p["requested_by"], p["on_behalf_of"])
+            if requester.kind == "agent" and policy.frozen(cur, requester.actor):
+                raise AccessDenied(f"{requester.actor} is write-frozen")
             if p["action"] == "remember":
-                flow = Flow(surface=payload.get("surface"), container=payload.get("container"),
-                            session_id=payload.get("session_id"))
+                flow = self._flow_surface(cur, Flow(
+                    surface=payload.get("surface"), container=p["source_scope_id"],
+                    participants=tuple(payload.get("participants", ())),
+                    session_id=payload.get("session_id"), project=payload.get("project"),
+                    touched_paths=tuple(payload.get("touched_paths", ())),
+                ))
                 if not scopes.writable(cur, requester, p["target_scope_id"]):
                     raise AccessDenied(
                         f"{requester.actor} is no longer enrolled as a writer"
@@ -654,12 +696,27 @@ class MemoryService:
                                      f" {pipeline.block_reason}")
                 layers = policy.load_layers_for_write(
                     cur, org_scope_id=self.settings.org_scope_id, agent=requester.actor,
-                    surface=payload.get("surface"), subjects=payload["subjects"],
+                    surface=flow.surface, subjects=payload["subjects"],
                 )
+                source = scopes.get_scope(cur, p["source_scope_id"])
+                current = policy.evaluate(layers, policy.Candidate(
+                    kind=payload["kind"], categories=tuple(payload["categories"]),
+                    origin_kind=payload["origin_kind"], subjects=tuple(payload["subjects"]),
+                    participants=flow.participants, surface=flow.surface,
+                    scope_class=source["trust_class"],
+                ))
+                if current.decision == "deny" or current.route_scope != payload.get(
+                    "route_scope", current.route_scope,
+                ):
+                    raise AccessDenied("the write no longer passes learning policy")
                 verdict = policy.Verdict(
                     "ask", payload.get("rule_id", "ask"), "confirmed by the user", {},
-                    ttl_days=payload.get("ttl_days"),
-                    sensitivity_floor=payload.get("sensitivity_floor"),
+                    ttl_days=min((ttl for ttl in (payload.get("ttl_days"), current.ttl_days)
+                                  if ttl is not None), default=None),
+                    sensitivity_floor=max(
+                        filter(None, (payload.get("sensitivity_floor"), current.sensitivity_floor)),
+                        key=policy.sensitivity_rank, default=None,
+                    ),
                 )
                 out = self._enact_write(
                     cur, requester, flow, verdict=verdict,
@@ -679,11 +736,13 @@ class MemoryService:
                         "memory_id": out["memory_id"], "status": out["status"]}
 
             if p["action"] == "forget":
-                mem = cur.execute(
-                    "SELECT * FROM memories WHERE id=%s", (payload["memory_id"],)
-                ).fetchone()
-                if mem is None or mem["scope_id"] != p["source_scope_id"]:
+                mem = self._get_readable_memory(cur, requester, payload["memory_id"], for_update=True)
+                if mem["scope_id"] != p["source_scope_id"]:
                     raise ValueError("the memory moved or vanished since the ask was issued")
+                if mem["status"] == "invariant" and not scopes.is_auditor(
+                    cur, Principal(human), self.settings.org_scope_id,
+                ):
+                    raise AccessDenied("invariants change only by explicit privileged action")
                 self._event(
                     cur, Principal(human), "CONFIRM", memory_id=payload["memory_id"],
                     scope_id=mem["scope_id"],
@@ -696,16 +755,24 @@ class MemoryService:
                 return {"pending_id": str(pending_id), "approved": True, "action": "forget",
                         "memory_id": str(mem["id"]), "status": status}
 
-            mem = cur.execute(
-                "SELECT * FROM memories WHERE id=%s", (payload["memory_id"],)
-            ).fetchone()
-            if mem is None or mem["scope_id"] != p["source_scope_id"]:
+            mem = self._get_readable_memory(cur, requester, payload["memory_id"], for_update=True)
+            if mem["scope_id"] != p["source_scope_id"]:
                 raise ValueError("the memory moved or vanished since the ask was issued")
+            if mem["status"] not in ("staged", "active", "invariant") or mem["invalid_at"]:
+                raise ValueError("the memory is no longer eligible for scope promotion")
             if not scopes.writable(cur, requester, p["target_scope_id"]):
                 raise AccessDenied(
                     f"{requester.actor} is no longer enrolled as a writer"
                     f" in {p['target_scope_id']}"
                 )
+            source = scopes.get_scope(cur, p["source_scope_id"])
+            target = scopes.get_scope(cur, p["target_scope_id"])
+            gate, write_verdict = self._promotion_rules(
+                cur, requester, mem, source, target, policy.crossing(cur, source, target),
+                Flow(surface=payload.get("surface"), participants=tuple(payload.get("participants", ()))),
+            )
+            if gate.decision == "deny" or write_verdict.decision == "deny":
+                raise AccessDenied("the promotion no longer passes policy")
             self._event(
                 cur, Principal(human), "CONFIRM", memory_id=payload["memory_id"],
                 scope_id=p["target_scope_id"],
@@ -724,22 +791,27 @@ class MemoryService:
         for users asking 'what is waiting on me'."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
+            auditor = scopes.is_auditor(cur, principal, self.settings.org_scope_id)
+            user = principal.effective_user
             if scope_id is not None:
                 self._require_reviewer(cur, principal, scope_id)
                 where, params = "p.resolved_at IS NULL AND p.target_scope_id=%s", [scope_id]
-            elif scopes.is_auditor(cur, principal, self.settings.org_scope_id):
+            elif auditor:
                 where, params = "p.resolved_at IS NULL", []
             else:
-                user = principal.effective_user
                 if user is None:
                     raise AccessDenied("pass a scope_id, or ask as a user or auditor")
-                where, params = "p.resolved_at IS NULL AND p.on_behalf_of=%s", [user]
+                where = ("p.resolved_at IS NULL AND (p.confirmer <> 'flow_user'"
+                         " OR p.on_behalf_of IS NULL OR p.on_behalf_of = %s)")
+                params = [user]
             rows = cur.execute(
                 f"SELECT p.id, p.action, p.ask_prompt, p.requested_by, p.on_behalf_of,"
                 f" p.source_scope_id, p.target_scope_id, p.confirmer, p.rule_id, p.created_at"
                 f" FROM pending_actions p WHERE {where} ORDER BY p.created_at",
                 params,
             ).fetchall()
+            if not auditor:
+                rows = [r for r in rows if user and policy.confirmer_refusal(cur, user, r) is None]
             return _plain(rows)
 
     # ---------- review surface: staged triage & held contradictions ----------
@@ -756,6 +828,8 @@ class MemoryService:
             else:
                 self._require_reviewer(cur, principal, scope_id)
                 where, params = "m.scope_id = %s", [scope_id]
+                if not scopes.is_auditor(cur, principal, self.settings.org_scope_id):
+                    where, params = self._source_filter(cur, principal, [scope_id], (where, params))
             rows = cur.execute(
                 f"""
                 SELECT m.*, q.id AS contradiction_id, q.contradicted_id, q.escalated_at
@@ -771,7 +845,7 @@ class MemoryService:
             for r in rows:
                 item = _plain(_public_memory(r))
                 item["contradicts"] = _plain(r["contradicted_id"])
-                item["provenance"] = self._provenance_hint(cur, str(r["id"]), r["scope_id"])
+                item["provenance"] = self._provenance_hint(cur, str(r["id"]), r["scope_id"], principal)
                 item["modules_touched"] = self._modules_hint(cur, str(r["id"]))
                 out.append(item)
             return out
@@ -786,9 +860,7 @@ class MemoryService:
             raise ValueError(f"unknown review action {action!r} (expected 'confirm' or 'reject')")
         with self.pool.connection() as conn:
             cur = conn.cursor()
-            mem = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
-            if mem is None:
-                raise NotFound(f"memory {memory_id!r} not found")
+            mem = self._get_readable_memory(cur, principal, memory_id, for_update=True)
             self._require_reviewer(cur, principal, mem["scope_id"])
             if mem["status"] != "staged":
                 raise ValueError(f"only staged memories are triaged; this one is {mem['status']}")
@@ -827,7 +899,7 @@ class MemoryService:
                 f"""
                 SELECT q.*, old.content AS contradicted_content, old.status AS contradicted_status,
                        old.scope_id, ch.content AS challenger_content,
-                       ch.status AS challenger_status
+                       ch.status AS challenger_status, ch.scope_id AS challenger_scope_id
                 FROM contradiction_queue q
                 JOIN memories old ON old.id = q.contradicted_id
                 LEFT JOIN memories ch ON ch.id = q.challenger_id
@@ -835,11 +907,19 @@ class MemoryService:
                 """,
             ).fetchall()
             auditor = scopes.is_auditor(cur, principal, self.settings.org_scope_id)
-            visible = [
-                r for r in rows
-                if auditor or (principal.effective_user is not None
-                               and scopes.user_can_see(cur, principal.effective_user, r["scope_id"]))
-            ]
+            visible = []
+            for row in rows:
+                challenger_scope = row.pop("challenger_scope_id")
+                if not auditor:
+                    if principal.kind != "user":
+                        continue
+                    try:
+                        self._get_readable_memory(cur, principal, str(row["contradicted_id"]))
+                        if challenger_scope:
+                            self._get_readable_memory(cur, principal, str(row["challenger_id"]))
+                    except AccessDenied:
+                        continue
+                visible.append(row)
             return _plain(visible)
 
     def resolve_contradiction(
@@ -855,21 +935,21 @@ class MemoryService:
         with self.pool.connection() as conn:
             cur = conn.cursor()
             q = cur.execute(
-                "SELECT * FROM contradiction_queue WHERE id=%s", (queue_id,)
+                "SELECT * FROM contradiction_queue WHERE id=%s FOR UPDATE", (queue_id,)
             ).fetchone()
             if q is None:
                 raise NotFound(f"contradiction queue item {queue_id!r} not found")
             if q["resolved_at"] is not None:
                 raise ValueError(f"queue item {queue_id} is already resolved ({q['resolution']})")
-            old = cur.execute(
-                "SELECT * FROM memories WHERE id=%s", (q["contradicted_id"],)
-            ).fetchone()
+            old = self._get_readable_memory(cur, principal, str(q["contradicted_id"]),
+                                            for_update=True)
             self._require_reviewer(cur, principal, old["scope_id"])
             challenger = None
             if q["challenger_id"] is not None:
-                challenger = cur.execute(
-                    "SELECT * FROM memories WHERE id=%s", (q["challenger_id"],)
-                ).fetchone()
+                challenger = self._get_readable_memory(cur, principal, str(q["challenger_id"]),
+                                                       for_update=True)
+                if challenger is not None:
+                    self._require_reviewer(cur, principal, challenger["scope_id"])
             if resolution in ("supersede", "keep_both") and challenger is None:
                 raise ValueError(f"queue item {queue_id} has no challenger memory to {resolution}")
 
@@ -1237,10 +1317,13 @@ class MemoryService:
         include_staged: bool = True, as_of: datetime | None = None, limit: int = 8,
     ) -> list[dict]:
         """Deliberate recall (doc 04 §2.2). Emits one READ event per delivery."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
         with self.pool.connection() as conn:
             cur = conn.cursor()
             if as_of is not None and not scopes.is_auditor(cur, principal, self.settings.org_scope_id):
                 raise AccessDenied("as-of queries are an audit feature (doc 05 §4.2)")
+            flow = self._flow_surface(cur, flow)
             chain = scopes.resolve_chain(cur, principal, flow)
             chain, rp, noted = self._degraded_read(cur, principal, flow, chain)
             hits = retrieval.search(
@@ -1248,13 +1331,14 @@ class MemoryService:
                 query_embedding=self.embedder.embed(query), settings=self.settings,
                 kinds=kinds, subjects=subjects,
                 include_staged=include_staged and rp.include_staged,
-                read_filter=rp.candidate_filter(self.settings.default_trust_floor),
+                read_filter=self._source_filter(cur, principal, chain, rp.candidate_filter(
+                    self.settings.default_trust_floor)),
                 weights=rp.weight_map(),
                 as_of=as_of, limit=limit,
             )
             self._deliver(cur, principal, flow, [str(h["id"]) for h in hits],
-                          path="deliberate", extra={"query": query, **noted})
-            return [self._present(cur, h) for h in hits]
+                          path="deliberate", extra=noted)
+            return [self._present(cur, h, principal) for h in hits]
 
     def context_block(
         self, principal: Principal, flow: Flow, *, focus: str | None = None,
@@ -1264,9 +1348,11 @@ class MemoryService:
         in scored order, then a clearly-fenced staged section."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
+            flow = self._flow_surface(cur, flow)
             chain = scopes.resolve_chain(cur, principal, flow)
             chain, rp, noted = self._degraded_read(cur, principal, flow, chain)
-            gates = rp.candidate_filter(self.settings.default_trust_floor)
+            gates = self._source_filter(cur, principal, chain, rp.candidate_filter(
+                self.settings.default_trust_floor))
             # Invariants are pinned, not ranked (doc 03 §1): they are always
             # included in ambient recall for their scope, budget permitting,
             # first — delivered because they are in force, not because they
@@ -1283,7 +1369,9 @@ class MemoryService:
             staged = [h for h in hits if h["status"] == "staged"]
 
             budget = token_budget * self.settings.chars_per_token
-            container_label = self._scope_label(cur, flow.container) if flow.container else "-"
+            container_label = (self._scope_label(cur, flow.container)
+                               if flow.container in chain else "-")
+            container_label = html.escape(str(container_label), quote=True)
             now = datetime.now(timezone.utc)
             head = f'<memoramum scope="{container_label}" generated="{now:%Y-%m-%dT%H:%MZ}">'
             lines, delivered = [head], []
@@ -1296,7 +1384,11 @@ class MemoryService:
                 lines.append(header)
                 budget -= len(header)
                 for h in rows:
-                    line = f"- {h['content']} [{self._line_hint(cur, h)}]"
+                    # Preserve one bullet per record. Neither a source nor its
+                    # label can terminate the context fence or inject a section.
+                    content = html.escape(" ".join(h["content"].splitlines()), quote=False)
+                    hint = html.escape(" ".join(self._line_hint(cur, h).splitlines()), quote=False)
+                    line = f"- {content} [{hint}]"
                     if budget - len(line) < 0:
                         return
                     lines.append(line)
@@ -1310,13 +1402,13 @@ class MemoryService:
 
             block_id = str(uuid.uuid4())
             self._deliver(cur, principal, flow, delivered, path="ambient",
-                          extra={"context_block_id": block_id, "focus": focus,
+                          extra={"context_block_id": block_id,
                                  "token_budget": token_budget, **noted})
             return {"block_id": block_id, "block": "\n".join(lines), "memory_ids": delivered}
 
     def status(
         self, principal: Principal, *, memory_id: str | None = None,
-        subject: str | None = None, scope: str | None = None,
+        subject: str | None = None, scope: str | None = None, flow: Flow | None = None,
     ) -> dict:
         """Read-only introspection (doc 04 §1 memory_status)."""
         if sum(x is not None for x in (memory_id, subject, scope)) != 1:
@@ -1324,7 +1416,7 @@ class MemoryService:
         with self.pool.connection() as conn:
             cur = conn.cursor()
             if memory_id is not None:
-                mem = self._get_readable_memory(cur, principal, memory_id)
+                mem = self._get_readable_memory(cur, principal, memory_id, flow=flow)
                 prov = cur.execute(
                     "SELECT * FROM memory_provenance WHERE memory_id=%s", (memory_id,)
                 ).fetchone()
@@ -1337,6 +1429,10 @@ class MemoryService:
                     " WHERE memory_id=%s GROUP BY action ORDER BY max(at)",
                     (memory_id,),
                 ).fetchall()
+                if self.settings.is_production and principal.kind == "agent":
+                    # Raw evidence and free-text justifications remain on the audit surface.
+                    sources, prov = [], None
+                self._audit_inspection(cur, principal, flow, [mem])
                 return {
                     "memory": _plain(_public_memory(mem)),
                     "retention": lifecycle.retention(mem, self.settings),
@@ -1354,17 +1450,35 @@ class MemoryService:
                     " AND status NOT IN ('tombstoned') ORDER BY recorded_at DESC",
                     (subject,),
                 ).fetchall()
-                # DSAR posture (doc 06 §2): the subject (or an auditor) sees
-                # everything ABOUT them, regardless of where it lives.
+                # A human DSAR and an agent delivery have different boundaries.
+                # Delegation cannot bypass the agent's enrollment and read policy.
+                if principal.kind == "agent":
+                    permitted = []
+                    for row in rows:
+                        try:
+                            permitted.append(self._get_readable_memory(
+                                cur, principal, str(row["id"]), flow=flow))
+                        except AccessDenied:
+                            continue
+                    rows = permitted
+                self._audit_inspection(cur, principal, flow, rows)
                 return {"subject": subject, "memories": [_plain(_public_memory(r)) for r in rows]}
             assert scope is not None
-            if not scopes.readable(cur, principal, scope):
+            if not self._readable_scope(cur, principal, scope):
                 raise AccessDenied(f"{principal.actor} may not read scope {scope}")
+            where, params = "true", []
+            if principal.kind == "agent" and not scopes.is_auditor(
+                cur, principal, self.settings.org_scope_id,
+            ):
+                where, params = self._agent_read_filter(cur, principal, scope, flow)
+            if not scopes.is_auditor(cur, principal, self.settings.org_scope_id):
+                where, params = self._source_filter(cur, principal, [scope], (where, params))
             rows = cur.execute(
-                "SELECT * FROM memories WHERE scope_id=%s AND status NOT IN ('tombstoned')"
-                " ORDER BY recorded_at DESC",
-                (scope,),
+                f"SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.status <> 'tombstoned'"
+                f" AND ({where}) ORDER BY m.recorded_at DESC",
+                [scope, *params],
             ).fetchall()
+            self._audit_inspection(cur, principal, flow, rows)
             return {"scope": scope, "memories": [_plain(_public_memory(r)) for r in rows]}
 
     # ---------- platform/audit reads ----------
@@ -1373,6 +1487,7 @@ class MemoryService:
         with self.pool.connection() as conn:
             cur = conn.cursor()
             mem = self._get_readable_memory(cur, principal, memory_id)
+            self._audit_inspection(cur, principal, None, [mem])
             return _plain(_public_memory(mem))
 
     def memory_history(self, principal: Principal, memory_id: str) -> list[dict]:
@@ -1380,6 +1495,9 @@ class MemoryService:
         traversal of worked-scenario step 6 starts here."""
         with self.pool.connection() as conn:
             cur = conn.cursor()
+            if (self.settings.is_production and principal.kind != "system"
+                    and not scopes.is_auditor(cur, principal, self.settings.org_scope_id)):
+                raise AccessDenied("memory history requires the auditor relation")
             self._get_readable_memory(cur, principal, memory_id)
             rows = cur.execute(
                 "SELECT seq, event_id, at, actor, on_behalf_of, action, scope_id, details"
@@ -1400,6 +1518,8 @@ class MemoryService:
     ) -> list[dict]:
         with self.pool.connection() as conn:
             cur = conn.cursor()
+            if not 1 <= limit <= 1000:
+                raise ValueError("limit must be between 1 and 1000")
             if not scopes.is_auditor(cur, principal, self.settings.org_scope_id):
                 raise AccessDenied("event-log queries require the auditor relation on the org scope")
             where, params = ["true"], []
@@ -1433,7 +1553,9 @@ class MemoryService:
             row = cur.execute("SELECT * FROM episodes WHERE id=%s", (episode_id,)).fetchone()
             if row is None:
                 raise NotFound(f"episode {episode_id!r} not found")
-            if not (scopes.readable(cur, principal, row["scope_id"])
+            if principal.kind == "agent" and self.settings.is_production:
+                raise AccessDenied("raw episodes belong to the platform audit surface")
+            if not (self._readable_scope(cur, principal, row["scope_id"])
                     or scopes.is_auditor(cur, principal, self.settings.org_scope_id)):
                 raise AccessDenied(f"{principal.actor} may not read episode {episode_id}")
             return _plain(row)
@@ -1445,6 +1567,15 @@ class MemoryService:
             cur, actor=principal.actor, on_behalf_of=principal.on_behalf_of, action=action,
             hash_chain_families=self.settings.hash_chain_families, **kw,
         )
+
+    def _audit_inspection(self, cur, principal: Principal, flow: Flow | None, rows: list) -> None:
+        # Inspection delivers content but must not reset decay or strengthen it.
+        if principal.kind == "agent" and rows:
+            flow = flow or Flow()
+            self._event(cur, principal, "READ", scope_id=flow.container,
+                        details={"memory_ids": [str(row["id"]) for row in rows],
+                                 "path": "inspection", "surface": flow.surface,
+                                 "session": flow.session_id})
 
     def _deliver(self, cur, principal: Principal, flow: Flow,
                  memory_ids: list[str], *, path: str, extra: dict) -> None:
@@ -1476,10 +1607,12 @@ class MemoryService:
         org baseline. The returned dict rides into the READ event details.
         """
         noted: dict[str, Any] = {}
-        stale = scopes.membership_staleness_seconds(cur, flow.surface)
-        if stale is not None and stale > self.settings.membership_staleness_bound_seconds:
-            chain = [s for s in chain if s not in scopes.synced_private(cur, chain)]
+        blocked, stale = scopes.stale_membership(
+            cur, chain, flow.surface, self.settings.membership_staleness_bound_seconds,
+        )
+        if stale is not None:
             noted["membership_staleness_seconds"] = round(stale)
+        chain = [scope_id for scope_id in chain if scope_id not in blocked]
         rp, degraded = policy.load_read_policy(
             cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
             surface=flow.surface,
@@ -1488,6 +1621,31 @@ class MemoryService:
             chain = [s for s in chain if s == principal.actor]
             noted["policy_degraded"] = True
         return chain, rp, noted
+
+    def _flow_surface(self, cur, flow: Flow) -> Flow:
+        surface = scopes.surface_for(cur, flow.container)
+        return replace(flow, surface=surface) if surface and surface != flow.surface else flow
+
+    def _promotion_rules(self, cur, principal, mem, source, target, crossing, flow):
+        origin = cur.execute(
+            "SELECT origin_kind FROM memory_provenance WHERE memory_id=%s", (mem["id"],)
+        ).fetchone()
+        source_surface = scopes.surface_for(cur, source["id"]) or flow.surface
+        target_surface = scopes.surface_for(cur, target["id"]) or source_surface
+        layers = policy.load_layers_for_write(
+            cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
+            surface=target_surface, additional_surface=source_surface, subjects=mem["subject_ids"],
+        )
+        return (
+            policy.promotion_gate(layers, crossing=crossing,
+                                  source_trust_class=source["trust_class"]),
+            policy.evaluate(layers, policy.Candidate(
+                kind=mem["kind"], categories=tuple(mem["categories"]),
+                origin_kind=origin["origin_kind"] if origin else "llm_inferred",
+                subjects=tuple(mem["subject_ids"]), participants=flow.participants,
+                surface=target_surface, scope_class=target["trust_class"],
+            )),
+        )
 
     def _route_subject(self, cur, subjects: list[str]) -> str | None:
         """route: {scope: subject} (doc 05 §1) — the write lands in the
@@ -1609,6 +1767,9 @@ class MemoryService:
                 (promoted_id, memory_id),
             )
             details["promoted_as"] = promoted_id
+        # Only the approved form is released. Retain the original's gates
+        # on a promotion that transformed its content (doc 06 §4).
+        cur.execute("DELETE FROM memory_source_scopes WHERE memory_id=%s", (promoted_id,))
         self._event(cur, principal, "PROMOTE_SCOPE", memory_id=memory_id,
                     scope_id=target_scope, details=details)
         return {"memory_id": promoted_id, "from": mem["scope_id"], "to": target_scope,
@@ -1618,6 +1779,10 @@ class MemoryService:
         return scopes._has_relation(
             cur, [self.settings.org_scope_id], "owner", principal.actor
         )
+
+    def _require_platform_admin(self, cur, principal: Principal) -> None:
+        if principal.kind != "system" and not self._is_org_admin(cur, principal):
+            raise AccessDenied("platform administration requires an org owner or system principal")
 
     def _require_incident_role(self, cur, principal: Principal) -> None:
         """Quarantine is an incident lever (doc 06 §3): org admins and
@@ -1672,6 +1837,7 @@ class MemoryService:
         episode provenance. Reflection candidates do NOT come through
         here — they go through the write pipeline like any agent's
         (doc 07 §2)."""
+        erasure.lock_writes(cur)
         subjects = sorted({s for m in inputs for s in m["subject_ids"]})
         categories = sorted({c for m in inputs for c in m["categories"]})
         sensitivity = max((m["sensitivity"] for m in inputs), key=policy.sensitivity_rank)
@@ -1713,6 +1879,7 @@ class MemoryService:
                 " WHERE memory_id=%s AND source_type='episode' ON CONFLICT DO NOTHING",
                 (successor_id, m["id"]),
             )
+        source_access.inherit(cur, successor_id, parents=[m["id"] for m in inputs])
         self._event(
             cur, principal, "PROPOSE", memory_id=successor_id, scope_id=scope_id,
             details={"origin_kind": "consolidated", "entered_status": status, "job": job},
@@ -1742,12 +1909,12 @@ class MemoryService:
 
     def _find_contradiction(
         self, cur, chain: list[str], content: str, embedding: list[float] | None,
-        exclude_ids: set[str] = frozenset(),
+        *, read_filter: tuple[str, list], exclude_ids: set[str] = frozenset(),
     ) -> dict | None:
         neighbors = retrieval.search(
             cur, scope_chain=chain, query=content, query_embedding=embedding,
             settings=self.settings, include_staged=True, limit=8,
-            read_filter=policy.CONTRADICTION_NEIGHBORS,
+            read_filter=read_filter,
         )
         for n in neighbors:
             if str(n["id"]) in exclude_ids:
@@ -1764,19 +1931,60 @@ class MemoryService:
         if scopes.is_auditor(cur, principal, self.settings.org_scope_id):
             return
         user = principal.effective_user
-        if principal.kind == "user" and user and scopes.user_can_see(cur, user, scope_id):
+        if principal.kind == "user" and user and self._readable_scope(cur, principal, scope_id):
             return
         raise AccessDenied(
             f"{principal.actor} may not review memories in {scope_id}:"
             " confirmers are scope members or auditors (doc 05 §3)"
         )
 
-    def _get_readable_memory(self, cur, principal: Principal, memory_id: str) -> dict:
-        mem = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
+    def _readable_scope(self, cur, principal: Principal, scope_id: str) -> bool:
+        if not scopes.readable(cur, principal, scope_id):
+            return False
+        if principal.kind == "system":
+            return True
+        blocked, _ = scopes.stale_membership(
+            cur, [scope_id], None, self.settings.membership_staleness_bound_seconds,
+        )
+        return not blocked
+
+    def _source_filter(self, cur, principal, chain, gates=("true", ())):
+        return source_access.candidate_filter(
+            cur, principal, chain, self.settings.membership_staleness_bound_seconds, gates,
+        )
+
+    def _agent_read_filter(self, cur, principal: Principal, scope_id: str,
+                           flow: Flow | None) -> tuple[str, list]:
+        flow_surface = self._flow_surface(cur, flow).surface if flow else None
+        scope_surface = scopes.surface_for(cur, scope_id)
+        rp, degraded = policy.load_read_policy(
+            cur, org_scope_id=self.settings.org_scope_id, agent=principal.actor,
+            surface=flow_surface or scope_surface, additional_surface=scope_surface,
+        )
+        if degraded and scope_id != principal.actor:
+            return "false", []
+        where, params = rp.candidate_filter(self.settings.default_trust_floor)
+        if not rp.include_staged:
+            where += " AND m.status <> 'staged'"
+        return f"{where} AND {retrieval.NOT_QUARANTINED} AND {retrieval.UNEXPIRED}", params
+
+    def _get_readable_memory(self, cur, principal: Principal, memory_id: str, *,
+                             flow: Flow | None = None, for_update: bool = False) -> dict:
+        lock = " FOR UPDATE" if for_update else ""
+        mem = cur.execute(f"SELECT * FROM memories WHERE id=%s{lock}", (memory_id,)).fetchone()
         if mem is None:
             raise NotFound(f"memory {memory_id!r} not found")
-        if not (scopes.readable(cur, principal, mem["scope_id"])
-                or scopes.is_auditor(cur, principal, self.settings.org_scope_id)):
+        if scopes.is_auditor(cur, principal, self.settings.org_scope_id):
+            return mem
+        if not self._readable_scope(cur, principal, mem["scope_id"]):
+            raise AccessDenied(f"{principal.actor} may not read memory {memory_id}")
+        gates = (self._agent_read_filter(cur, principal, mem["scope_id"], flow)
+                 if principal.kind == "agent" else ("true", []))
+        where, params = self._source_filter(cur, principal, [mem["scope_id"]], gates)
+        visible = cur.execute(
+            f"SELECT 1 FROM memories m WHERE m.id=%s AND ({where})", [memory_id, *params],
+        ).fetchone()
+        if visible is None:
             raise AccessDenied(f"{principal.actor} may not read memory {memory_id}")
         return mem
 
@@ -1804,7 +2012,7 @@ class MemoryService:
             return list(prov["activity"].get("modules_touched") or [])
         return []
 
-    def _provenance_hint(self, cur, memory_id: str, scope_id: str) -> str:
+    def _provenance_hint(self, cur, memory_id: str, scope_id: str, principal: Principal) -> str:
         """One line an agent can weigh and cite: origin, place, date, author,
         reinforcement count (doc 04 §1)."""
         prov = cur.execute(
@@ -1825,6 +2033,9 @@ class MemoryService:
                 "llm_inferred": "noted", "agent_observed": "observed",
                 "consolidated": "consolidated", "imported": "imported"}.get(
                     prov["origin_kind"] if prov else "", "recorded")
+        if (ep and ep["scope_id"] != scope_id and self.settings.is_production
+                and not self._readable_scope(cur, principal, ep["scope_id"])):
+            ep = None  # promotion releases the fact, not a private source label
         where = self._scope_label(cur, ep["scope_id"] if ep else scope_id)
         parts = [f"{verb} in {where}"]
         if ep:
@@ -1851,10 +2062,10 @@ class MemoryService:
             bits.append(f"valid {row['valid_at']:%b %Y}–{end}")
         return "; ".join(bits)
 
-    def _present(self, cur, row: dict) -> dict:
+    def _present(self, cur, row: dict, principal: Principal) -> dict:
         out = _plain(_public_memory(row))
         out["score"] = row.get("score")
-        out["provenance"] = self._provenance_hint(cur, str(row["id"]), row["scope_id"])
+        out["provenance"] = self._provenance_hint(cur, str(row["id"]), row["scope_id"], principal)
         return out
 
 

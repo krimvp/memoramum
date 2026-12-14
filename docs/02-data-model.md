@@ -2,7 +2,7 @@
 
 Reference schema for the memory store. Given in Postgres terms (the reference stack, [doc 07 §3](07-operations.md)), but every access goes through the service API — the DDL is a specification of *shape*, not a public contract. Storage-agnostic interfaces sit above it; [ADR-0004](adr/0004-postgres-reference-stack.md) records why one Postgres.
 
-Four core tables: `scopes`, `episodes`, `memories` (+ `memory_provenance`), `memory_events`. Policy tables live in [doc 05](05-policy.md).
+Four core tables: `scopes`, `episodes`, `memories` (+ `memory_provenance`), `memory_events`. Policy tables live in [doc 05](05-policy.md). The [Python implementation](adr/0007-python-reference-implementation.md) packages the migrations with the service.
 
 ---
 
@@ -26,6 +26,9 @@ CREATE TABLE scopes (
 - The `module` family holds monorepo-module conventions ([doc 01 §3.1](01-concepts-and-scopes.md), [ADR-0009](adr/0009-module-scope-family.md)): `parent_scope_id` is the project container, so access review stays a subtree walk. Which modules a flow touches is resolved from file paths through an operational **`module_paths`** table (`module_scope_id`, `glob`; most-specific match wins), admin-maintained and consulted at both write-time tagging and read-time chain inclusion ([ADR-0010](adr/0010-module-boundary-detection.md)). Unmatched paths belong to no module and fall back to the project scope.
 
 ## 2. Memories
+
+Supersession links successive statements and preserves the earlier validity
+window ([ADR-0001](adr/0001-supersede-dont-overwrite.md)).
 
 ```sql
 CREATE TABLE memories (
@@ -124,6 +127,11 @@ CREATE TABLE memory_derivations (              -- PROV wasDerivedFrom, N per mem
 CREATE INDEX ON memory_derivations (source_type, source_id);   -- reverse walk: erasure cascade, quarantine
 ```
 
+The operational table `memory_source_scopes(memory_id, scope_id)` stores additional
+source requirements. Each entry can narrow visibility. A memory still has one
+owning scope. Keep these requirements separate from full derivation lineage so
+an explicit promotion releases only the approved fact ([ADR-0024](adr/0024-source-visibility.md)).
+
 The reverse index is the workhorse: *erasure cascade* ("delete everything derived from this message") and *poisoning quarantine* ("suspend everything derived from source S") are both reverse walks over `memory_derivations`.
 
 `origin_kind` directly answers the audit requirement "was this an explicit ask or suggested by the LLM," and it drives lifecycle defaults: `explicit_user_ask` skips staging; `llm_inferred`/`agent_observed` start `staged` ([doc 03 §2](03-lifecycle.md)); `consolidated` inherits the *minimum* trust of its inputs.
@@ -148,7 +156,7 @@ CREATE TABLE memory_events (
                     'POLICY_CHANGE','ENROLLMENT_CHANGE')),
     memory_id    uuid,                     -- NULLable: policy/enrollment events aren't per-memory
     scope_id     text,
-    details      jsonb NOT NULL DEFAULT '{}',  -- action-specific: query, rule_id, old/new scope, context block id…
+    details      jsonb NOT NULL DEFAULT '{}',  -- action-specific: rule_id, old/new scope, context block id…
     prev_hash    bytea,                    -- optional hash chain: sha256(canonical(event) || prev_hash)
     curr_hash    bytea
 );
@@ -159,9 +167,10 @@ CREATE INDEX ON memory_events (action, at);
 
 Design points:
 
-- **Reads are events.** Every memory delivered into an agent's context — ambient block or deliberate search — produces `READ` events (batched: one event per delivery with the memory-id list in `details`). This is the single most load-bearing audit decision: it is what answers "why did the bot say that?" and it is what makes reinforcement-by-useful-retrieval measurable. Cost trade-offs and mitigation in [ADR-0006](adr/0006-log-reads.md).
+- **Reads are events.** Every memory delivered into an agent's context — ambient block, deliberate search or agent inspection — produces `READ` events (batched: one event per delivery with the memory-id list in `details`). This is the single most load-bearing audit decision: it is what answers "why did the bot say that?" and it is what makes reinforcement-by-useful-retrieval measurable. Cost trade-offs and mitigation in [ADR-0006](adr/0006-log-reads.md).
 - **Policy decisions are events**, including denials. "What has agent X been prevented from learning" is a query, not a shrug.
 - **Erasure-compatible.** Events carry ids and metadata, not memory content (content lives in `memories`/`episodes`); after a hard erasure the log keeps a content-free `TOMBSTONE` event and the chain stays intact — hashes commit to event envelopes, not to erased content ([doc 06 §2](06-audit-privacy-security.md)).
+- **Audit detail minimization.** New events retain an action-specific set of identifiers, decisions, and operational measurements. `READ` retains delivery identifiers and path. `POLICY_DECISION` retains categories, subject identifiers, and participant identifiers for policy simulation. Queries, ambient focus, notes, justifications, and free-form reasons are omitted before hashes are computed. Existing rows retain the contents and hashes recorded at append time.
 - **Hash chain optional.** On by default per-scope-family for `subject:*` scopes (highest compliance value), off elsewhere until needed; periodic head-hash anchoring to an object-lock bucket. Tamper-*evidence*, not tamper-*proofing*.
 
 ## 6. Retention & sizing posture

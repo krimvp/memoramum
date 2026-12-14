@@ -23,11 +23,11 @@ a deterministic local implementation. Run once with `memoramum-extract`
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
-from . import scopes
+from . import erasure, scopes
 from .principals import Flow, Principal
 
 
@@ -119,6 +119,8 @@ class ExtractionWorker:
     def run(self, now: datetime | None = None, *, only_scopes: list[str] | None = None) -> dict:
         """Process every due scope (a worker deployment may shard with
         `only_scopes`)."""
+        if isinstance(self.extractor, NoneExtractor):
+            return {}  # disabled extraction leaves episodes owed to a future extractor
         now = now or datetime.now(timezone.utc)
         out: dict = {}
         for scope in self.due_scopes(now):
@@ -135,31 +137,45 @@ class ExtractionWorker:
         with self.svc.pool.connection() as conn:
             rows = conn.cursor().execute(
                 "SELECT e.scope_id, min(e.occurred_at) AS oldest, max(e.occurred_at) AS newest"
-                " FROM episodes e LEFT JOIN extraction_state x ON x.scope_id = e.scope_id"
+                " FROM episodes e"
                 " WHERE e.content IS NOT NULL"
-                " AND e.recorded_at > coalesce(x.processed_through, '-infinity')"
+                " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
                 " GROUP BY e.scope_id ORDER BY e.scope_id",
             ).fetchall()
         return [r for r in rows if r["newest"] <= now - debounce or r["oldest"] <= now - cap]
 
     def _run_scope(self, scope_id: str) -> dict:
+        # Try rather than wait: overlapping schedulers skip busy scopes.
+        # The transaction lock is released on every exit, including faults.
         with self.svc.pool.connection() as conn:
-            cur = conn.cursor()
-            episodes = cur.execute(
-                "SELECT e.* FROM episodes e LEFT JOIN extraction_state x ON x.scope_id = e.scope_id"
-                " WHERE e.scope_id = %s AND e.content IS NOT NULL"
-                " AND e.recorded_at > coalesce(x.processed_through, '-infinity')"
-                " ORDER BY e.occurred_at",
-                (scope_id,),
-            ).fetchall()
-            scope = cur.execute("SELECT * FROM scopes WHERE id=%s", (scope_id,)).fetchone()
-            agent = self._responsible_agent(cur, scope_id)
-            project = scopes.flow_project_scope(cur, scope_id)
+            acquired = conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS acquired",
+                (f"extraction/{scope_id}",),
+            ).fetchone()["acquired"]
+            if not acquired:
+                return {"episodes": 0, "proposed": [], "skipped": "scope already processing"}
+            erasure.lock_writes(conn.cursor())
+            return self._process_scope(scope_id, conn)
+
+    def _process_scope(self, scope_id: str, conn) -> dict:
+        cur = conn.cursor()
+        episodes = cur.execute(
+            "SELECT e.* FROM episodes e"
+            " WHERE e.scope_id = %s AND e.content IS NOT NULL"
+            " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
+            " ORDER BY e.occurred_at",
+            (scope_id,),
+        ).fetchall()
+        scope = cur.execute("SELECT * FROM scopes WHERE id=%s", (scope_id,)).fetchone()
+        agent = self._responsible_agent(cur, scope_id)
+        project = scopes.flow_project_scope(cur, scope_id)
 
         result: dict = {"episodes": len(episodes), "proposed": []}
+        if not episodes:
+            return result  # another run or an erasure already drained this scope
         if agent is None:
             # No agent is enrolled to write here: nothing may be learned
-            # (default deny); the watermark still advances — these episodes
+            # (default deny); receipts still commit — these episodes
             # are not owed a retry.
             result["skipped"] = "no writer_agent enrolled in the scope chain"
         else:
@@ -186,20 +202,24 @@ class ExtractionWorker:
                     content=cand.content, kind=cand.kind, origin_kind="agent_observed",
                     subjects=list(cand.subjects), categories=list(cand.categories),
                     justification=cand.justification,
-                    source_episode_ids=list(cand.source_episode_ids),
+                    source_episode_ids=list(cand.source_episode_ids), _connection=conn,
                 )
                 result["proposed"].append(
                     {"content": cand.content, "decision": verdict["decision"],
                      "memory_id": verdict.get("memory_id")}
                 )
-        with self.svc.pool.connection() as conn:
-            conn.cursor().execute(
-                "INSERT INTO extraction_state (scope_id, processed_through, last_run_at)"
-                " VALUES (%s, %s, now())"
-                " ON CONFLICT (scope_id) DO UPDATE"
-                " SET processed_through = excluded.processed_through, last_run_at = now()",
-                (scope_id, max(e["recorded_at"] for e in episodes)),
-            )
+        conn.cursor().execute(
+            "INSERT INTO extraction_state (scope_id, processed_through, last_run_at)"
+            " VALUES (%s, %s, now())"
+            " ON CONFLICT (scope_id) DO UPDATE"
+            " SET processed_through = greatest(extraction_state.processed_through,"
+            " excluded.processed_through), last_run_at = now()",
+            (scope_id, max(e["recorded_at"] for e in episodes)),
+        )
+        cur.executemany(
+            "INSERT INTO extraction_receipts (episode_id, extractor_version) VALUES (%s,%s)",
+            [(e["id"], self.extractor.version) for e in episodes],
+        )
         return result
 
     def _responsible_agent(self, cur, scope_id: str) -> str | None:
@@ -223,10 +243,6 @@ class ExtractionWorker:
 
 
 def main() -> None:
-    from .config import settings_from_env
-    from .db import make_pool
-    from .service import MemoryService
+    from .worker import main as run_worker
 
-    settings = settings_from_env()
-    service = MemoryService(make_pool(settings.database_url), settings)
-    print(ExtractionWorker(service).run())
+    run_worker(once="extraction")

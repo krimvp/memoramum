@@ -524,8 +524,8 @@ class ReadPolicy:
         return " AND ".join(where), params
 
 
-# Contradiction neighbors are judged whatever their trust, so that path
-# reads with a zero floor and no other gate. Named so no caller reaches
+# Internal system comparisons judge neighbors at any trust level.
+# User and agent writes also apply the caller's read and write gates. Named so no caller reaches
 # an ungated read by omission.
 CONTRADICTION_NEIGHBORS = ReadPolicy(trust_floor=0.0).candidate_filter(0.0)
 
@@ -620,6 +620,7 @@ class PolicyUnavailable(Exception):
 def load_layers(
     cur, *, org_scope_id: str, agent: str, surface: str | None,
     subjects: list[str] | tuple = (), override: tuple | None = None,
+    additional_surface: str | None = None,
 ) -> list[PolicyLayer]:
     """The layer stack for one evaluation: org → surface → agent →
     user-preference (one per user subject — users tighten what is
@@ -629,6 +630,8 @@ def load_layers(
     specs = [("org", org_scope_id)]
     if surface:
         specs.append(("surface", f"surface:{surface}"))
+    if additional_surface and additional_surface != surface:
+        specs.append(("surface", f"surface:{additional_surface}"))
     specs.append(("agent", agent))
     for s in subjects or ():
         if s.startswith("user:"):
@@ -666,13 +669,18 @@ def load_layers_for_write(cur, **kw) -> list[PolicyLayer]:
 
 
 def load_read_policy(cur, *, org_scope_id: str, agent: str,
-                     surface: str | None) -> tuple[ReadPolicy, bool]:
+                     surface: str | None,
+                     additional_surface: str | None = None) -> tuple[ReadPolicy, bool]:
     """The merged read-side rules for this agent/surface, and whether the
     engine was unreachable — then the built-in org baseline stands in and
     the caller fails closed beyond the agent's own scope (doc 07 §5)."""
     try:
-        return read_policy(load_layers(cur, org_scope_id=org_scope_id, agent=agent,
-                                       surface=surface)), False
+        # A statement error aborts its transaction. Roll back the policy
+        # query before trying the fail-closed read on the same connection.
+        with cur.connection.transaction():
+            layers = load_layers(cur, org_scope_id=org_scope_id, agent=agent,
+                                 surface=surface, additional_surface=additional_surface)
+        return read_policy(layers), False
     except psycopg.Error:
         return read_policy([BUILTIN_ORG_LAYER]), True
 
@@ -681,6 +689,10 @@ def store_document(cur, parsed: dict, *, created_by: str) -> dict:
     """Store `parsed` as the next version of its (layer, applies_to) slot.
     Returns the new version, the previous one, and the strategy-level diff
     the POLICY_CHANGE event carries."""
+    # Serialize version allocation even for the first document in a slot,
+    # where there is no previous row to lock.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+                ("policy/" + parsed["layer"], parsed["applies_to"]))
     prev = cur.execute(
         "SELECT version, document FROM policies WHERE layer=%s AND applies_to=%s"
         " ORDER BY version DESC LIMIT 1",
@@ -738,7 +750,7 @@ def simulate(cur, parsed: dict, *, org_scope_id: str, days: int) -> dict:
             origin_kind=d["origin_kind"],
             subjects=tuple(d.get("subjects") or ()),
             participants=tuple(d.get("participants") or ()),
-            surface=d.get("surface"),
+            surface=d.get("surface"), scope_class=d.get("scope_class", "internal_public"),
         ))
         if new.decision != d.get("verdict"):
             changed.append({"event_id": str(r["event_id"]), "at": r["at"].isoformat(),
@@ -756,6 +768,12 @@ def simulate(cur, parsed: dict, *, org_scope_id: str, days: int) -> dict:
 
 def frozen(cur, actor: str) -> bool:
     """Break-glass (doc 05 §5): is this agent write-frozen?"""
+    cur.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))",
+                (f"agent_freeze:{actor}",))
+    return _freeze_exists(cur, actor)
+
+
+def _freeze_exists(cur, actor: str) -> bool:
     return cur.execute(
         "SELECT 1 FROM agent_freezes WHERE agent=%s AND released_at IS NULL LIMIT 1",
         (actor,),
@@ -763,7 +781,9 @@ def frozen(cur, actor: str) -> bool:
 
 
 def set_freeze(cur, agent: str, *, frozen_: bool, by: str, reason: str) -> None:
-    if frozen_ and not frozen(cur, agent):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"agent_freeze:{agent}",))
+    if frozen_ and not _freeze_exists(cur, agent):
         cur.execute(
             "INSERT INTO agent_freezes (agent, frozen_by, reason) VALUES (%s,%s,%s)",
             (agent, by, reason),

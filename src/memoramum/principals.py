@@ -20,9 +20,19 @@ def validate_principal(principal: str) -> str:
     kind, _, rest = principal.partition(":")
     if kind not in PRINCIPAL_KINDS or not rest:
         raise PrincipalError(
-            f"invalid principal {principal!r}: expected 'user:<id>', 'agent:<id>' or 'system:<id>'"
+            "invalid principal: expected 'user:<id>', 'agent:<id>' or 'system:<id>'"
         )
     return principal
+
+
+def validate_http_principal(principal: str) -> str:
+    # An HTTP principal must survive both single-value headers and the
+    # comma-separated credential and delegation settings unambiguously.
+    if not isinstance(principal, str) or any(
+        ch.isspace() or not ch.isprintable() or ch in ",=" for ch in principal
+    ):
+        raise PrincipalError("invalid HTTP principal")
+    return validate_principal(principal)
 
 
 @dataclass(frozen=True)

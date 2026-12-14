@@ -1,18 +1,21 @@
-"""Connection pool and migration runner.
-
-One Postgres (ADR-0004): memories, episodes, events, scopes, and relation
-tuples live in a single transactional store, so a write + its provenance +
-its event commit atomically.
-"""
+"""One transactional Postgres store (ADR-0004)."""
 
 from __future__ import annotations
 
 import importlib.resources
 import sys
+from functools import cache
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
+
+
+def _configure(conn: psycopg.Connection) -> None:
+    # Timestamptz values cross both API boundaries as UTC ISO strings, even
+    # when the database runs in the operator's local time zone.
+    conn.execute("SET TIME ZONE 'UTC'")
+    conn.commit()
 
 
 def make_pool(database_url: str) -> ConnectionPool:
@@ -20,32 +23,74 @@ def make_pool(database_url: str) -> ConnectionPool:
         database_url,
         min_size=1,
         max_size=10,
+        timeout=5,
         kwargs={"row_factory": dict_row},
+        configure=_configure,
         open=True,
     )
 
 
-def migrate(database_url: str) -> list[str]:
-    """Apply pending SQL migrations in filename order; returns those applied."""
-    files = sorted(
-        p
-        for p in importlib.resources.files("memoramum.migrations").iterdir()
-        if p.name.endswith(".sql")
+@cache
+def migration_files() -> tuple:
+    return tuple(
+        sorted(
+            (
+                p
+                for p in importlib.resources.files("memoramum.migrations").iterdir()
+                if p.name.endswith(".sql")
+            ),
+            key=lambda p: p.name,
+        )
     )
+
+
+def schema_ready(pool: ConnectionPool) -> bool:
+    """Check the deployed schema and runtime role without scanning customer rows."""
+    try:
+        with pool.connection(timeout=0.5) as conn:
+            conn.execute("SET LOCAL statement_timeout = '750ms'")
+            row = conn.execute(
+                """
+                SELECT NOT pg_is_in_recovery()
+                   AND current_setting('transaction_read_only') = 'off'
+                   AND (SELECT count(*) FROM pg_extension
+                        WHERE extname IN ('vector', 'pg_trgm')) = 2
+                   AND has_table_privilege('memory_events', 'INSERT')
+                   AND has_table_privilege('memories', 'SELECT')
+                   AND has_table_privilege('scopes', 'SELECT')
+                   AND has_table_privilege('worker_schedule', 'SELECT')
+                   AND has_table_privilege('memory_source_scopes', 'SELECT')
+                   AND has_table_privilege('extraction_receipts', 'SELECT')
+                   AND (SELECT count(*) FROM schema_migrations WHERE name = ANY(%s)) = %s
+                   AS ready
+                """,
+                ([f.name for f in migration_files()], len(migration_files())),
+            ).fetchone()
+            return bool(row and row["ready"])
+    except (psycopg.Error, PoolTimeout, PoolClosed):
+        return False
+
+
+def migrate(database_url: str) -> list[str]:
+    """Serialize competing deploys, including creation of the migration ledger."""
     applied: list[str] = []
     with psycopg.connect(database_url) as conn:
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('memoramum'), hashtext('migrate'))"
+        )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             " name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
         )
-        done = {r[0] for r in conn.execute("SELECT name FROM schema_migrations").fetchall()}
-        for f in files:
+        done = {
+            r[0] for r in conn.execute("SELECT name FROM schema_migrations").fetchall()
+        }
+        for f in migration_files():
             if f.name in done:
                 continue
             conn.execute(f.read_text())
             conn.execute("INSERT INTO schema_migrations (name) VALUES (%s)", (f.name,))
             applied.append(f.name)
-        conn.commit()
     return applied
 
 
@@ -53,5 +98,11 @@ def main() -> None:
     from .config import settings_from_env
 
     url = sys.argv[1] if len(sys.argv) > 1 else settings_from_env().database_url
-    applied = migrate(url)
+    try:
+        applied = migrate(url)
+    except psycopg.Error as error:
+        # Never print the DSN or database error details containing row values.
+        raise SystemExit(
+            f"migration failed ({type(error).__name__}, SQLSTATE {error.sqlstate})"
+        ) from None
     print(f"applied: {applied or 'nothing (up to date)'}")

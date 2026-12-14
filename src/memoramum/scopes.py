@@ -61,6 +61,12 @@ def ancestors(cur, scope_id: str) -> list[dict[str, Any]]:
     ).fetchall()
 
 
+def surface_for(cur, scope_id: str | None) -> str | None:
+    if scope_id is None:
+        return None
+    return next((row["surface"] for row in ancestors(cur, scope_id) if row["surface"]), None)
+
+
 def flow_project_scope(cur, container_scope_id: str | None) -> str | None:
     """The project container of a flow (ADR-0009/0010): the nearest container
     ancestor of `container` whose parent has family 'surface' — structural,
@@ -266,34 +272,50 @@ def resolve_chain(cur, principal: Principal, flow: Flow) -> list[str]:
     return [s for s in chain if readable(cur, principal, s)]
 
 
-def membership_staleness_seconds(cur, surface: str | None) -> float | None:
-    """Seconds since the surface's last membership-sync heartbeat
-    (doc 07 §5), or None when there is nothing to measure: no surface in
-    the flow, or a surface that has never synced — its membership is
-    authored directly in the service and has no sync to go stale."""
-    if not surface:
-        return None
-    row = cur.execute(
-        "SELECT EXTRACT(epoch FROM now() - synced_at) AS age"
-        " FROM membership_sync WHERE surface = %s",
-        (surface,),
-    ).fetchone()
-    return float(row["age"]) if row else None
+def stale_membership(
+    cur, scope_ids: list[str], flow_surface: str | None, bound_seconds: float,
+) -> tuple[set[str], float | None]:
+    """Return private scopes that fail closed and the oldest stale watermark.
 
+    Each scope uses its stored surface, inherited from its ancestors when
+    omitted. A cross-surface chain can have more than one watermark.
+    Service-native memberships with no watermark do not expire (doc 07 §5).
+    """
+    ages = {
+        row["surface"]: float(row["age"])
+        for row in cur.execute(
+            "SELECT surface, EXTRACT(epoch FROM now() - synced_at) AS age"
+            " FROM membership_sync WHERE synced_at < now() - make_interval(secs => %s)",
+            (bound_seconds,),
+        ).fetchall()
+    }
+    if not ages:
+        return set(), None
 
-def synced_private(cur, scope_ids: list[str]) -> set[str]:
-    """The subset whose visibility rests on synced surface membership AND
-    whose trust class is private — exactly the scopes that fail closed
-    beyond the doc 07 §5 staleness bound. Service-native families
-    (subject, agent, org) have no surface and are never dropped."""
-    if not scope_ids:
-        return set()
+    oldest = ages.get(flow_surface)
+    blocked = set()
     rows = cur.execute(
-        "SELECT id FROM scopes WHERE id = ANY(%s)"
-        " AND trust_class = 'private' AND surface IS NOT NULL",
+        """
+        WITH RECURSIVE up AS (
+            SELECT s.id AS root, s.parent_scope_id, s.surface, s.trust_class, 0 AS depth
+            FROM scopes s WHERE s.id = ANY(%s)
+            UNION ALL
+            SELECT up.root, p.parent_scope_id, p.surface, p.trust_class, up.depth + 1
+            FROM scopes p JOIN up ON p.id = up.parent_scope_id
+        )
+        SELECT root, (array_agg(surface ORDER BY depth) FILTER (WHERE surface IS NOT NULL))[1]
+                     AS surface, bool_or(trust_class = 'private') AS private
+        FROM up GROUP BY root
+        """,
         (scope_ids,),
     ).fetchall()
-    return {r["id"] for r in rows}
+    for row in rows:
+        age = ages.get(row["surface"])
+        if age is not None:
+            oldest = age if oldest is None else max(oldest, age)
+            if row["private"]:
+                blocked.add(row["root"])
+    return blocked, oldest
 
 
 def is_auditor(cur, principal: Principal, org_scope_id: str) -> bool:

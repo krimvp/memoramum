@@ -48,6 +48,10 @@ Per-agent policy can tighten any of these (e.g. `ask` mode: every `llm_inferred`
 
 ## 3. Bi-temporal validity and supersession
 
+Contradiction candidates must clear retrieval's relevance gates
+([ADR-0016](adr/0016-absolute-relevance-admission.md)). An unrelated nearest
+neighbor supplies no evidence for closing the current fact.
+
 Adopted from Zep/Graphiti ([ADR-0001](adr/0001-supersede-dont-overwrite.md)): **facts are never edited or deleted on contradiction; their validity window is closed and a successor is linked.**
 
 The four timestamps, on the worked scenario:
@@ -70,6 +74,11 @@ The four timestamps, on the worked scenario:
 **The judge.** Whether a candidate and a neighbor state the same fact, conflicting facts, or different facts is a three-way question — `duplicate` / `contradiction` / `unrelated` — behind one pluggable seam. The deterministic dev judges (`exact`: duplicates only; `overlap`: token overlap, never deployed) leave real contradiction detection off. The **System One judge** ([ADR-0019](adr/0019-system-one-contradiction-judge.md)) asks that question as a single *choice* question over the pair and gets calibrated probabilities back, not a written verdict; a `contradiction` or `duplicate` counts only above a fixed confidence gate (0.8 — a false contradiction supersedes a good memory, a missed one only delays it), and any fault (no answer, a malformed one, a timeout) is `unrelated`, so the write continues as it would without a model and the consolidator, the `wrong` signal and the review queue remain the paths in. The probabilities, the confidence, the model id and the token usage of a counted verdict ride on the `PROPOSE` event as `details.judge` — the evidence a reviewer sees next to `supersedes` / `contradicts`.
 
 ## 4. Promotion
+
+Each memory retains one owning scope ([ADR-0002](adr/0002-single-scope-per-memory.md)).
+Policy routing of a new IDE convention chooses its initial home
+([ADR-0013](adr/0013-dev-time-routing-defaults.md)). Moving an existing memory
+to a broader home requires scope promotion.
 
 Two distinct promotions, both explicit, both evented:
 
@@ -107,7 +116,7 @@ R = exp( -t / S )
 | `expires_at` (policy TTL per category) reached | archive (or tombstone, if the category demands hard deletion — e.g. anything tagged `health`) |
 | `deprecated` older than history-retention window | archive |
 
-Archived is reversible (`RESTORE`); it is a working-set boundary, not a deletion.
+Archived is reversible (`RESTORE`); it is a working-set boundary, not a deletion. A hard-deletion TTL still applies to archived and deprecated memories: leaving the working set does not extend retention.
 
 ## 6. Hard forgetting
 
@@ -116,7 +125,9 @@ Four hard paths, all detailed in [doc 06](06-audit-privacy-security.md):
 1. **User forget** — "forget that about me" / review-UI delete: memory → `archived` (default) or `tombstoned` (on request); subject-scope memories always tombstone on explicit user request.
 2. **Admin bulk revoke by provenance** — "everything derived from source S / learned by agent A / recorded in window T1–T2": reverse walk over `memory_derivations`, mass `QUARANTINE` then review → tombstone. This is the poisoning-incident lever.
 3. **TTL tombstone** — categories whose policy mandates hard deletion at expiry.
-4. **GDPR erasure** — `subject_ids` lookup + derivation cascade; hard-delete content and embeddings (including vector-index hygiene), keep content-free tombstone events.
+4. **GDPR erasure** — `subject_ids` lookup + derivation cascade; hard-delete content and embeddings (including vector-index hygiene), scrub candidate copies in pending actions and close their confirmations, keep content-free tombstone events.
+
+Hard erasure is terminal. Retried jobs do not emit a second transition for an already-erased memory, and stale lifecycle work cannot restore its status.
 
 ## 7. Lifecycle of the worked scenario, compressed
 

@@ -5,7 +5,7 @@ supersede active memories) and its review resolutions.
 Contradiction judging is LLM-shaped; these tests run the deterministic
 'overlap' dev judge behind the same seam a model judge plugs into."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from conftest import ADMIN, DANA, SAGE_FOR_DANA, SYSTEM, TEST_DB

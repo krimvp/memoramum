@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from . import events, lifecycle, policy
+from . import erasure, events, lifecycle, policy
 from .config import Settings
 from .pii import Analyzer
 from .principals import Flow, Principal
@@ -151,6 +151,27 @@ def _note(cur, settings: Settings, action: str, row: dict, details: dict) -> Non
     )
 
 
+def _duplicate_groups(rows: list[dict], judge: lifecycle.Judge):
+    if isinstance(judge, lifecycle.ExactJudge):
+        groups = {}
+        for row in rows:
+            groups.setdefault(lifecycle.normalize(row["content"]), []).append(row["id"])
+        yield from (ids for ids in groups.values() if len(ids) > 1)
+        return
+    taken = set()
+    for i, first in enumerate(rows):
+        if first["id"] in taken:
+            continue
+        ids = [first["id"]]
+        for other in rows[i + 1:]:
+            if (other["id"] not in taken
+                    and judge.judge(other["content"], first["content"]) == "duplicate"):
+                ids.append(other["id"])
+                taken.add(other["id"])
+        if len(ids) > 1:
+            yield ids
+
+
 class Consolidator:
     def __init__(self, pipeline: WritePipeline):
         self.pipeline = pipeline
@@ -179,9 +200,8 @@ class Consolidator:
         linked. The write path already reinforces same-chain duplicates
         (doc 03 §4) — what lands here are copies that arrived through
         different chains, e.g. a promotion into a scope that already knew
-        the fact. Candidate generation is a per-scope pairwise pass in the
-        reference implementation (embedding-neighborhood pre-filtering is
-        an optimization, not a semantic).
+        the fact. Exact matches group by normalized text in one pass.
+        A semantic judge still needs pairwise comparisons within the scope.
 
         The per-scope boundary is load-bearing under the module topology
         (ADR-0009): sibling module scopes (`module:proj/a`, `module:proj/b`)
@@ -192,30 +212,28 @@ class Consolidator:
         job compares across sibling scopes."""
         merged: list[dict] = []
         with self.pipeline.pool.connection() as conn:
-            cur = conn.cursor()
-            scope_ids = [r["scope_id"] for r in cur.execute(
+            scope_ids = [r["scope_id"] for r in conn.execute(
                 "SELECT m.scope_id FROM memories m"
                 f" WHERE m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
                 " GROUP BY m.scope_id HAVING count(*) > 1 ORDER BY m.scope_id",
             ).fetchall()]
-            for scope_id in scope_ids:
+        for scope_id in scope_ids:
+            # One transaction per scope. Don't lock unrelated live memories
+            # while comparing candidates, particularly with a remote judge.
+            with self.pipeline.pool.connection() as conn:
+                cur = conn.cursor()
+                erasure.lock_writes(cur)
                 rows = cur.execute(
-                    "SELECT m.* FROM memories m WHERE m.scope_id=%s"
+                    "SELECT m.id, m.content FROM memories m WHERE m.scope_id=%s"
                     f" AND m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
-                    " ORDER BY m.recorded_at",
-                    (scope_id,),
+                    " ORDER BY m.recorded_at, m.id", (scope_id,),
                 ).fetchall()
-                taken: set[str] = set()
-                for i, a in enumerate(rows):
-                    if str(a["id"]) in taken:
-                        continue
-                    group = [a]
-                    for b in rows[i + 1:]:
-                        if str(b["id"]) in taken:
-                            continue
-                        if self.pipeline.judge.judge(b["content"], a["content"]) == "duplicate":
-                            group.append(b)
-                            taken.add(str(b["id"]))
+                for ids in _duplicate_groups(rows, self.pipeline.judge):
+                    group = cur.execute(
+                        "SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.id=ANY(%s::uuid[])"
+                        f" AND m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
+                        " ORDER BY m.id FOR UPDATE OF m", (scope_id, ids),
+                    ).fetchall()
                     if len(group) < 2:
                         continue
                     winner = max(group, key=lambda m: (
@@ -284,7 +302,10 @@ class Consolidator:
         promoted: list[str] = []
         with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
-            for row in cur.execute("SELECT * FROM memories WHERE status='staged'").fetchall():
+            for row in cur.execute(
+                "SELECT m.* FROM memories m WHERE m.status='staged'"
+                f" AND {_NOT_QUARANTINED} ORDER BY m.id FOR UPDATE OF m"
+            ).fetchall():
                 if lifecycle.promotion_due(cur, row, self.settings, now):
                     lifecycle.promote(cur, self.settings, CONSOLIDATOR, row)
                     promoted.append(str(row["id"]))
@@ -336,7 +357,7 @@ class Consolidator:
                 "SELECT m.* FROM memories m WHERE m.status='staged' AND m.access_count=0"
                 " AND m.recorded_at <= %s AND NOT EXISTS ("
                 "   SELECT 1 FROM memory_events e WHERE e.memory_id=m.id"
-                "   AND e.action IN ('REINFORCE','CONFIRM'))",
+                "   AND e.action IN ('REINFORCE','CONFIRM')) ORDER BY m.id FOR UPDATE OF m",
                 (now - timedelta(days=self.settings.staged_idle_archive_days),),
             ).fetchall()
             for row in idle:
@@ -347,7 +368,7 @@ class Consolidator:
             # Active, R below threshold → PROPOSE-style event first (so the
             # candidacy is visible), archive on a later run past the grace.
             flagged, archived = [], []
-            for row in cur.execute("SELECT * FROM memories WHERE status='active'").fetchall():
+            for row in cur.execute("SELECT * FROM memories WHERE status='active' ORDER BY id FOR UPDATE").fetchall():
                 if lifecycle.retention(row, self.settings, now) >= self.settings.decay_archive_threshold:
                     continue
                 proposal = cur.execute(
@@ -374,7 +395,7 @@ class Consolidator:
                 " LEFT JOIN memory_provenance p ON p.memory_id = m.id"
                 " LEFT JOIN scopes s ON s.id = m.scope_id"
                 " WHERE m.expires_at IS NOT NULL AND m.expires_at <= %s"
-                " AND m.status IN ('staged','active','invariant')",
+                " AND m.status <> 'tombstoned' ORDER BY m.id FOR UPDATE OF m",
                 (now,),
             ).fetchall()
             out["ttl"], out["ttl_tombstoned"] = [], []
@@ -385,7 +406,7 @@ class Consolidator:
                     lifecycle.tombstone(cur, self.settings, CONSOLIDATOR, row,
                                         reason="expires_at reached")
                     out["ttl_tombstoned"].append(str(row["id"]))
-                else:
+                elif row["status"] != "archived":
                     lifecycle.archive(cur, self.settings, CONSOLIDATOR, row,
                                       "expires_at reached")
                     out["ttl"].append(str(row["id"]))
@@ -395,7 +416,7 @@ class Consolidator:
                 "SELECT m.* FROM memories m WHERE m.status='deprecated' AND EXISTS ("
                 "   SELECT 1 FROM memory_events e WHERE e.memory_id=m.id"
                 "   AND e.action IN ('SUPERSEDE','DEPRECATE')"
-                "   GROUP BY e.memory_id HAVING max(e.at) <= %s)",
+                "   GROUP BY e.memory_id HAVING max(e.at) <= %s) ORDER BY m.id FOR UPDATE OF m",
                 (now - timedelta(days=self.settings.history_retention_days),),
             ).fetchall()
             for row in stale:
@@ -503,11 +524,6 @@ class Consolidator:
 
 
 def main() -> None:
-    from .config import settings_from_env
-    from .db import make_pool
-    from .service import MemoryService
+    from .worker import main as run_worker
 
-    settings = settings_from_env()
-    service = MemoryService(make_pool(settings.database_url), settings)
-    summary = Consolidator(service).run()
-    print(summary)
+    run_worker(once="consolidator")

@@ -2,12 +2,12 @@
 
 How agents actually use the system: the tool surface, the two read paths, the write paths, retrieval scoring, and the prompt contract that teaches agents *when* to remember and recall. This answers "agents should know how and when to access this memory."
 
-The service exposes two facades over one API core ([ADR-0005](adr/0005-standalone-service-mcp.md)):
+The [reference implementation](adr/0007-python-reference-implementation.md) exposes two facades over one API core ([ADR-0005](adr/0005-standalone-service-mcp.md)):
 
 - an **MCP server** — the *only* agent-facing surface; tools below are MCP tool definitions;
-- a **REST/gRPC API** — for platform code (session bootstrapping, review UIs, admin, audit queries), never for agents.
+- a **REST API** — for platform code (session bootstrapping, review UIs, admin, audit queries), never for agents.
 
-Agents reach the MCP facade one of two ways ([ADR-0015](adr/0015-remote-mcp-streamable-http.md)): **launched** — the surface integration spawns a per-session stdio server with the principal pair and flow in its environment — or **connected** — the harness speaks streamable HTTP to the central deployment's endpoint, authenticating with the same principal-bound bearer tokens as REST ([ADR-0014](adr/0014-bearer-token-rest-auth.md)) and asserting `on_behalf_of` plus the flow in per-request `X-Memoramum-*` headers, the same trust the launcher's environment already carries. Either way no agent holds store credentials, and everything an agent can do to memory is one of the seven tools below.
+Agents reach the MCP facade one of two ways. A surface integration can launch a trusted per-session stdio server with the principal pair and flow in its environment. A harness can connect over streamable HTTP and authenticate with the same principal-bound bearer tokens as REST. The harness supplies the flow and optional `on_behalf_of` in per-request `X-Memoramum-*` headers. Production HTTP requires an explicit grant for that delegation and an MCP `Host` allowlist. [ADR-0015](adr/0015-remote-mcp-streamable-http.md) · [ADR-0020](adr/0020-fail-closed-hosted-authentication.md)
 
 Every call is authenticated as a principal pair (`agent`, optional `on_behalf_of` user) and carries a **flow context** — surface, container, session id — from which the service resolves the scope chain. For dev-time flows (`surface:ide`) the context also names the project it works against and the paths it touched, which the service maps onto the *existing* `project/*` and `module:*` scopes ([ADR-0012](adr/0012-dev-time-agent-surface.md)). Agents never name raw scope ids in reads; they describe where they are, the service decides what that makes visible.
 
@@ -15,7 +15,12 @@ Every call is authenticated as a principal pair (`agent`, optional `on_behalf_of
 
 ## 1. Tool surface (MCP)
 
-Seven tools. Deliberately few: every agent-facing memory system that works (Letta, MemGPT, Claude's memory tool) keeps the verb set small and pushes intelligence into descriptions and prompts.
+Seven memory verbs plus `memory_confirm`, for eight registered tools. Tool descriptions and the prompt contract explain when to call them.
+
+Production HTTP MCP accepts agent credentials only. Use separate token maps for
+the two facades. Recall accepts limits of 1–100. The REST context budget is
+1–32,768 tokens. REST request bodies are limited to 4 MiB. Apply additional
+connection, rate and payload limits at ingress for both facades.
 
 ### `memory_recall`
 
@@ -31,6 +36,9 @@ Seven tools. Deliberately few: every agent-facing memory system that works (Lett
 Returns scored memories, each with: `id`, `content`, `kind`, `status`, `scope_id`, `valid_at`/`invalid_at`, `confidence`, and a one-line provenance hint (`"observed in #deploys, 2026-03-03, from @dana; reinforced 2×"`). The provenance hint is not decoration — agents are instructed to weigh and, where useful, *cite* it ("per @dana in #deploys…"), which is what makes agent answers auditable by users downstream.
 
 ### `memory_remember`
+
+The MCP default is `llm_inferred`. Supply `explicit_user_ask` only for an
+actual user instruction. Extraction and consolidation origins are internal.
 
 ```jsonc
 { "content": "Team Atlas deploys to production only on Tuesdays",
@@ -86,7 +94,9 @@ Scope promotion. Almost always returns `ask` ([doc 05 §3](05-policy.md)). The o
 { "memory_id": "…" }   // or { "subject": "user:dana" } / { "scope": "channel/C0DEP" }
 ```
 
-Read-only introspection: lifecycle state, provenance summary, event history digest. Powers in-chat transparency ("what do you know about me?" must be answerable *in the surface*, not only in an admin UI).
+Inspection reports lifecycle state and a history digest. In production, agents
+receive neither raw source links nor free-text provenance. Agent inspection emits
+a `READ` without refreshing recall recency ([ADR-0024](adr/0024-source-visibility.md)). Powers in-chat transparency ("what do you know about me?" must be answerable *in the surface*, not only in an admin UI).
 
 ### `memory_observe`
 
@@ -111,6 +121,8 @@ Platform code (not the agent) calls `POST /v1/context-block` at session start / 
   "focus": "last 6 messages of the thread…",     // optional retrieval focus
   "token_budget": 1200 }
 ```
+
+`principal` is optional with bearer authentication. If supplied, `principal.agent` must match the token and any `X-Memoramum-Actor` header. The caller can supply `on_behalf_of` in the body or via `X-Memoramum-On-Behalf-Of`. Values supplied in both places must agree. In production the exact `(actor, on_behalf_of)` pair must have a delegation grant.
 
 The service resolves the scope chain, runs retrieval (§3), and assembles a bounded block, Zep-style:
 
@@ -195,14 +207,14 @@ The contract is persuasive; the *enforcement* is server-side policy ([doc 05](05
 
 ## 5. REST surface (platform/admin)
 
-REST callers authenticate with **bearer tokens bound to principals** ([ADR-0014](adr/0014-bearer-token-rest-auth.md)): the deployment issues each platform component, admin, or reviewer a token, and the token — not a caller-asserted header — names the `actor` of every call (`401` without a valid token; `403` when a request asserts a different actor than its token is bound to). `on_behalf_of` stays caller-asserted, the same trust extended to the surface integration that launches the MCP server with the principal pair in its environment ([ADR-0005](adr/0005-standalone-service-mcp.md)). `/healthz` is open; with no tokens configured the facade runs an unauthenticated dev-mode shim that refuses to bind beyond loopback.
+REST callers authenticate with **bearer tokens bound to principals**. The token names the `actor` of each call. Missing, invalid, or repeated credentials return `401`. An actor mismatch or unauthorized delegation returns `403`. REST rejects repeated identity headers with `400`. In `development`, the default mode, the CLI permits header-asserted identity without tokens on loopback. `production` always requires tokens on `/v1` routes and disables the interactive API docs and OpenAPI endpoint. Health probes are open. [ADR-0014](adr/0014-bearer-token-rest-auth.md) · [ADR-0020](adr/0020-fail-closed-hosted-authentication.md)
 
 | Endpoint | Purpose |
 |---|---|
 | `POST /v1/context-block` | ambient recall (§2.1) |
 | `POST /v1/episodes` | register source episodes (platform ingestion, not agents) |
 | `POST /v1/membership-sync` | per-surface sync heartbeat from platform ingestion; feeds the retrieval staleness bound ([doc 07 §5](07-operations.md)) |
-| `GET /v1/memories/{id}` / `GET /v1/memories/{id}/history` | record + full event history (Mem0-style changelog) |
+| `GET /v1/memories/{id}` / `GET /v1/memories/{id}/history` | record + event history (history requires system or auditor privileges in production) |
 | `GET /v1/subjects/{principal}/memories` | "everything about X" (review UI, DSAR) |
 | `GET /v1/scopes/{id}/memories` | scope inventory (channel admin view) |
 | `GET /v1/review/staged` / `POST /v1/memories/{id}/review` | staged-triage queue; confirm/reject by a scope member ([doc 03 §4](03-lifecycle.md)) |

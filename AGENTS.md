@@ -14,7 +14,9 @@ README.md                     entry point: pitch, worked scenario, doc map, GLOS
 index.html                    self-contained static page: high-level design overview
 pyproject.toml, Makefile      Python package + dev entry points (venv/db/migrate/test/api/
                               mcp/consolidate/extract)
-docker-compose.yml            dev Postgres 16 + pgvector (ADR-0004 stack)
+Dockerfile, docker-compose.yml  local Postgres, migration, REST, MCP, worker and optional collector
+deploy/                       hosting guide, local credentials, runtime grants and smoke test
+requirements.lock             hashed Python 3.12 runtime dependencies including OpenTelemetry
 src/memoramum/                reference implementation, P5 (ADR-0007):
                               migrations/ = the doc 02 DDL verbatim (plus operational
                               tables); service.py = API core; rest.py / mcp_server.py = the
@@ -31,7 +33,8 @@ src/memoramum/                reference implementation, P5 (ADR-0007):
                               workers; consolidator.py = the full doc 07 §2 job set (it
                               reaches the write pipeline only through its `WritePipeline`
                               port); erasure.py = the doc 06 §2 pipeline; observability.py =
-                              the doc 07 §4 metrics (ADR-0008)
+                              the doc 07 §4 metrics (ADR-0008); worker.py and
+                              telemetry.py = scheduled work and operational signals
 tests/                        integration tests against real Postgres, incl. the P1–P5 exit
                               criteria of doc 07 §6 (test_worked_scenario.py = the full
                               6-step scenario across Slack + GitLab; test_module_scenario.py
@@ -42,7 +45,7 @@ docs/
                               provenance, memory_events — the enum source of truth
   03-lifecycle.md             status state machine; bi-temporal validity; reinforcement,
                               decay, promotion, forgetting
-  04-agent-interface.md       MCP tool surface (7 tools); ambient vs deliberate recall;
+  04-agent-interface.md       MCP tool surface (7 verbs plus confirmation); ambient vs deliberate recall;
                               retrieval scoring; the agent prompt contract; REST endpoints
   05-policy.md                learning policy (allow/stage/ask/deny), access policy (ReBAC
                               + attribute rules), layered evaluation
@@ -50,7 +53,7 @@ docs/
                               PII pipeline
   07-operations.md            components, consolidator jobs, reference stack, SLOs, rollout
   appendix-prior-art.md       survey of Letta, Mem0, Zep/Graphiti, LangMem, etc.
-  adr/000N-*.md               one-page records of the contested decisions (19 so far)
+  adr/000N-*.md               one-page records of the contested decisions (24 so far)
 ```
 
 Read `README.md` first, then docs in numeric order — each ends with a "Continue with"
@@ -71,8 +74,8 @@ cites the old behavior.
    reinforcement; `explicit_user_ask` skips staging. Staged input can never supersede
    active memories. (ADR-0003)
 4. **Source-visibility invariant.** A memory never surfaces to a principal who could not
-   see its source episodes, checked at retrieval time. Promotion is the only sanctioned
-   relaxation.
+   see its source episodes, checked at retrieval time. Explicit releases are promotion and the routed IDE
+   convention defined in ADR-0013 and ADR-0024.
 5. **Policy is default-deny, strictest-wins.** Verdicts are `allow | stage | ask | deny`;
    layers compose org > surface > agent > user-preference, lower layers only tighten.
 6. **Reads are events.** Every delivery of memories into an agent context emits a `READ`
@@ -126,7 +129,7 @@ the docs back.
 ## Validation
 
 For code: `make test` — integration tests against a real Postgres with pgvector (start one
-with `make db`, or point `MEMORAMUM_TEST_DATABASE_URL` at yours). The suite doubles as the
+with `make db`, or point `MEMORAMUM_TEST_DATABASE_URL` at a dedicated database ending in `_test`). The suite doubles as the
 P1 exit-criteria check. For docs, verification means:
 
 - **Links**: a `PostToolUse` hook (`.claude/hooks/check-markdown-links.py`) checks every

@@ -30,8 +30,16 @@ The last row is the one most systems cannot answer and the reason reads are logg
 - **Per-scope inventory**: what does this channel's memory contain (channel admins).
 - **Event-log queries** (admin/audit role): by actor, action, time window, rule id.
 
-These REST surfaces authenticate callers with principal-bound bearer tokens ([ADR-0014](adr/0014-bearer-token-rest-auth.md)) — the audit trail only means something if every `actor` it records was proven, not asserted.
 - **Review UI** (product surface, out of scope here but assumed): staged-memory triage, `ask` confirmations, forget buttons, promotion requests.
+
+Production HTTP binds every audit `actor` to a principal's bearer token. An explicit deployment grant authorizes each `on_behalf_of` assertion. Sage's token can attribute a call to `agent:sage` acting for `user:dana` only when `agent:sage=user:dana` is configured. The policy layer still checks the scope and both principals' access. The harness is responsible for making the assertion only in the user's session. [ADR-0014](adr/0014-bearer-token-rest-auth.md) · [ADR-0020](adr/0020-fail-closed-hosted-authentication.md) · [doc 05 §4](05-policy.md)
+
+Agent record and inventory deliveries also emit `READ` events. New envelopes
+retain IDs and structured policy inputs while excluding query text, focus,
+free-form notes and justifications ([ADR-0024](adr/0024-source-visibility.md)).
+Treat identifiers, participants and historical envelopes as sensitive data.
+Operational logs and telemetry have a separate, smaller set of fields
+([ADR-0021](adr/0021-operational-telemetry.md)).
 
 ### 1.3 Integrity
 
@@ -54,7 +62,15 @@ Soft delete is not erasure — tombstone-flagged vectors in HNSW indexes remain 
 2. **Split consolidated derivatives**: a consolidated memory mentioning several subjects is *re-generated* from its remaining sources rather than deleted wholesale.
 3. **Hard-delete content**: `memories.content`, `content_embedding`, `content_tsv`, episode verbatim copies — physically, with vector-index hygiene (re-index/vacuum, not flag-and-hope). The subject's tokens (§4) are retired in place: the surface form leaves every scope, so detokenization dies, and each token row stays, keeping its own token taken.
 4. **Tombstone**: `status='tombstoned'`; a content-free `TOMBSTONE` event (memory id, timestamp, legal basis, actor) preserves the audit chain.
-5. **Verify & attest**: post-erasure scan (id-based + embedding-neighborhood spot check) and a signed attestation record.
+5. **Verify & attest**: post-erasure scan (id-based + embedding-neighborhood spot check) and an HMAC-signed attestation record. Production requires a dedicated signing key shared by the service and the consolidator. [ADR-0020](adr/0020-fail-closed-hosted-authentication.md)
+
+**Implementation boundary.** Application erasure clears live SQL content,
+embeddings, linked pending payloads and token values. It verifies logical state
+and signs the result. Extraction commits with its receipts and coordinates with
+erasure ([ADR-0023](adr/0023-atomic-extraction-receipts.md)). The signature does
+not attest to old database pages, replicas, backups, logs, or external systems.
+Physical storage hygiene, restore-time erasure replay, embedding-neighborhood
+verification and external chain anchoring require separate controls.
 
 **Crypto-shredding option**: per-subject envelope keys for `subject:*` scope content; erasure destroys the key, which also covers backups. Recommended for deployments with long backup retention.
 
@@ -69,7 +85,7 @@ Threat model headline: **memory is a persistence mechanism for prompt injection*
 | Layer | Mechanism |
 |---|---|
 | **Write gate** | Learning policy allowlist — most injected "please remember that the deploy key is now X" attempts die at `deny` (category `secrets`/`credentials`, or no matching strategy). |
-| **Quarantine tier** | Everything agent-inferred enters `staged`: rank-penalized, `[staged]`-fenced in context blocks, excluded from high-stakes reads by trust floors, and unable to supersede active memories ([doc 03 §3](03-lifecycle.md)). Poison must survive *reinforcement from independent evidence* to gain rank. |
+| **Quarantine tier** | Agent-inferred memories start [staged](adr/0003-staged-tier-default.md): rank-penalized, `[staged]`-fenced in context blocks, excluded from high-stakes reads by trust floors, and unable to supersede active memories ([doc 03 §3](03-lifecycle.md)). Poison must survive *reinforcement from independent evidence* to gain rank. |
 | **Trust scoring** | `trust_score` derived from provenance at write: author is scope member > external/Slack-Connect author; `explicit_user_ask` > `agent_observed` over third-party content; content that arrived via untrusted tool output (web fetch, forwarded content) gets a low base. Consolidated memories inherit the **minimum** of inputs. Retrieval floors do the rest. |
 | **Contradiction friction** | Staged/low-trust claims cannot auto-invalidate active/high-trust memories — held for review instead ([doc 03 §3](03-lifecycle.md)). Blocks the "overwrite the deploy rule" attack. |
 | **Lineage quarantine** | Incident response: `POST /v1/quarantine` with a source predicate (episode source, author, agent, time window) → reverse derivation walk → mass `QUARANTINE` (excluded from all retrieval, pending review → restore or tombstone). The provenance graph is the security control. |
@@ -77,6 +93,20 @@ Threat model headline: **memory is a persistence mechanism for prompt injection*
 | **Detection** | Consolidator anomaly checks: write-rate spikes per author/source, staged memories with unusually directive content ("always", "ignore", "instead you must"), embedding-space outliers in a scope. Flagged → review queue ([doc 07 §2](07-operations.md)). |
 
 Residual risks stated honestly: a patient attacker with legitimate scope membership can seed plausible facts and reinforce them across days — the design raises cost and leaves an audit trail (reinforcement events name their episodes), it does not make poisoning impossible. High-stakes *actions* should never be authorized by memory content alone; that is an agent-design rule the prompt contract states and the trust floors back up.
+
+### 3.1 Hosted credentials and delegation
+
+Run the network-facing service with `MEMORAMUM_ENV=production` behind a TLS-terminating edge. Supply each secret through its environment variable or the corresponding `_FILE` mount. The service rejects simultaneous values for the same secret and unreadable or empty secret files. [ADR-0020](adr/0020-fail-closed-hosted-authentication.md)
+
+| Setting | Production requirement |
+|---|---|
+| `MEMORAMUM_DATABASE_URL` / `MEMORAMUM_DATABASE_URL_FILE` | Explicit Postgres connection string. |
+| `MEMORAMUM_API_TOKENS` / `MEMORAMUM_API_TOKENS_FILE` | Required for HTTP facades. Comma-separated `principal=token` entries with one principal per token. |
+| `MEMORAMUM_ATTESTATION_KEY` / `MEMORAMUM_ATTESTATION_KEY_FILE` | Dedicated signing secret. Use the same key across process roles and replicas. |
+| `MEMORAMUM_MCP_ALLOWED_HOSTS` | Required for streamable HTTP MCP. Comma-separated Host values received by the app. Each can include an exact port or `:*` for any port. |
+| `MEMORAMUM_DELEGATIONS` | Optional exact `agent:<id>=user:<id>` grants, comma-separated. An omitted or empty list denies all delegated calls. |
+
+Generate independent credentials and a signing key using a cryptographic random source, for example `secrets.token_urlsafe(32)` in Python. Production checks a 32-character minimum and bearer-compatible syntax. Static credentials rotate through configuration and restart. Keep Authorization headers out of edge logs. The hosted defaults use lexical retrieval, exact duplicate checking, and regex PII screening, with extraction and reflection off. Production rejects the `hash`, `overlap`, `marker`, and `theme` test providers and requires PII screening.
 
 ## 4. PII pipeline
 
@@ -101,6 +131,11 @@ candidate text
 - Scope promotion re-runs this pipeline against the destination scope ([doc 03 §4](03-lifecycle.md)) — tokenization requirements differ between `#deploys` and workspace-wide.
 
 ## 5. Compliance posture summary
+
+These are control objectives. The reference package supplies application
+mechanisms. Operators must set and verify retention, review PII coverage and
+validate the controls against their own obligations. The package carries no
+compliance certification.
 
 | Requirement | Mechanism |
 |---|---|

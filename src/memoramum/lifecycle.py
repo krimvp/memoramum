@@ -28,7 +28,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from . import events
+from . import events, source_access
 from .principals import Principal
 
 log = logging.getLogger(__name__)
@@ -182,7 +182,7 @@ class JevJudge:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             # URLError covers HTTPError (401/422/429/529); ValueError covers
             # bad JSON and every schema mismatch parse_jev_answer raises.
-            log.warning("jev judge unavailable, verdict falls to 'unrelated': %s", e)
+            log.warning("jev judge unavailable, verdict falls to 'unrelated' (%s)", type(e).__name__)
             return "unrelated"
         self._local.evidence = answer
         if answer["confidence"] < JEV_CONFIDENCE_GATE:
@@ -200,7 +200,7 @@ def parse_jev_answer(data: Any) -> dict[str, Any]:
     if not isinstance(ans, dict) or ans.get("type") != "choice":
         raise ValueError("answer 'relation' is not a choice answer")
     choice, confidence, probs = ans.get("choice"), ans.get("confidence"), ans.get("probabilities")
-    if choice not in JEV_CRITERIA:
+    if not isinstance(choice, str) or choice not in JEV_CRITERIA:
         raise ValueError(f"unknown choice {choice!r}")
     if not _is_probability(confidence):
         raise ValueError(f"confidence {confidence!r} is not a probability")
@@ -260,6 +260,11 @@ def promotion_due(cur, mem: dict[str, Any], settings, now: datetime | None = Non
     if mem["status"] != "staged":
         return False
     now = now or datetime.now(timezone.utc)
+    if cur.execute(
+        "SELECT 1 FROM quarantine_items WHERE memory_id=%s AND resolved_at IS NULL LIMIT 1",
+        (mem["id"],),
+    ).fetchone():
+        return False
 
     unresolved = cur.execute(
         "SELECT 1 FROM contradiction_queue WHERE resolved_at IS NULL"
@@ -336,17 +341,20 @@ def _floor_applies(cur, mem: dict[str, Any]) -> bool:
 
 # ---------- re-observation and supersession inputs (doc 03 §3–4) ----------
 
-def find_duplicate(cur, chain: list[str], content: str) -> dict[str, Any] | None:
+def find_duplicate(cur, chain: list[str], content: str, *,
+                   read_filter: tuple[str, list]) -> dict[str, Any] | None:
     """An existing live memory in the chain with the same normalized
     content; the narrowest scope wins. The SQL spells `normalize`."""
     if not chain:
         return None
     return cur.execute(
-        "SELECT * FROM memories WHERE scope_id = ANY(%s)"
-        " AND status IN ('staged','active','invariant')"
+        "SELECT m.* FROM memories m WHERE m.scope_id = ANY(%s)"
+        " AND m.status IN ('staged','active','invariant') AND m.invalid_at IS NULL"
+        " AND (m.expires_at IS NULL OR m.expires_at > now())"
+        f" AND ({read_filter[0]})"
         " AND lower(btrim(regexp_replace(content, '\\s+', ' ', 'g'))) = %s"
         " ORDER BY array_position(%s::text[], scope_id) LIMIT 1",
-        (chain, normalize(content), chain),
+        (chain, *read_filter[1], normalize(content), chain),
     ).fetchone()
 
 
@@ -406,12 +414,21 @@ def _record(cur, settings, principal: Principal, action: str, mem: dict[str, Any
     )
 
 
+def _live_row(cur, mem: dict[str, Any]) -> dict[str, Any] | None:
+    """Lock and refresh caller snapshots; a hard erasure is terminal."""
+    row = cur.execute("SELECT * FROM memories WHERE id=%s FOR UPDATE", (mem["id"],)).fetchone()
+    return row if row is not None and row["status"] != "tombstoned" else None
+
+
 def reinforce(cur, settings, principal: Principal, mem: dict[str, Any], signal: str,
               details: dict[str, Any]) -> None:
     """One reinforcement signal (doc 03 §5). `useful` and `re_observation`
     raise strength and reset t (REINFORCE); `confirm` also lifts confidence
     and is the human's CONFIRM; `wrong` lowers confidence and queues
     contradiction review — doubt is a review item, not a forget power."""
+    mem = _live_row(cur, mem)
+    if mem is None:
+        return
     if signal == "wrong":
         cur.execute(
             "UPDATE memories SET confidence = greatest(0.05, confidence - 0.2) WHERE id=%s",
@@ -446,6 +463,9 @@ def reobserve(cur, settings, principal: Principal, flow, dup: dict[str, Any], *,
     explicit ask confirms it; anything else is a re-observation, counted
     only from an independent episode. Returns (signal, status after), or
     None when nothing counted."""
+    dup = _live_row(cur, dup)
+    if dup is None:
+        return None
     dup_id = str(dup["id"])
     if not confirm and not independent_evidence(cur, dup_id, episode_ids):
         return None
@@ -455,6 +475,7 @@ def reobserve(cur, settings, principal: Principal, flow, dup: dict[str, Any], *,
             " VALUES (%s,'episode',%s) ON CONFLICT DO NOTHING",
             (dup_id, eid),
         )
+    source_access.inherit(cur, dup_id, episodes=episode_ids)
     signal = "confirm" if confirm else "re_observation"
     reinforce(cur, settings, principal, dup, signal,
               {"signal": signal, "episodes": episode_ids,
@@ -466,7 +487,12 @@ def reobserve(cur, settings, principal: Principal, flow, dup: dict[str, Any], *,
 
 
 def promote(cur, settings, principal: Principal, mem: dict[str, Any]) -> None:
-    cur.execute("UPDATE memories SET status='active' WHERE id=%s", (mem["id"],))
+    changed = cur.execute(
+        "UPDATE memories SET status='active' WHERE id=%s AND status='staged' RETURNING id",
+        (mem["id"],),
+    ).fetchone()
+    if changed is None:
+        return
     _record(cur, settings, principal, "PROMOTE_STATUS", mem,
             {"from": mem["status"], "to": "active"})
 
@@ -474,7 +500,7 @@ def promote(cur, settings, principal: Principal, mem: dict[str, Any]) -> None:
 def maybe_promote(cur, settings, memory_id: str) -> bool:
     """Micro-run of the consolidator's status-promotion job
     (doc 07 §2: event-triggered micro-runs on reinforcement)."""
-    mem = cur.execute("SELECT * FROM memories WHERE id=%s", (memory_id,)).fetchone()
+    mem = cur.execute("SELECT * FROM memories WHERE id=%s FOR UPDATE", (memory_id,)).fetchone()
     if mem is None or not promotion_due(cur, mem, settings):
         return False
     promote(cur, settings, CONSOLIDATOR, mem)
@@ -482,14 +508,26 @@ def maybe_promote(cur, settings, memory_id: str) -> bool:
 
 
 def archive(cur, settings, principal: Principal, mem: dict[str, Any], reason: str) -> None:
-    cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
+    changed = cur.execute(
+        "UPDATE memories SET status='archived' WHERE id=%s AND status=%s"
+        " AND status NOT IN ('archived','tombstoned') RETURNING id",
+        (mem["id"], mem["status"]),
+    ).fetchone()
+    if changed is None:
+        return
     _record(cur, settings, principal, "ARCHIVE", mem, {"from": mem["status"], "reason": reason})
 
 
 def reject(cur, settings, principal: Principal, mem: dict[str, Any],
            details: dict[str, Any]) -> None:
     """A human turns a staged memory down (doc 03 §4): it leaves to archive."""
-    cur.execute("UPDATE memories SET status='archived' WHERE id=%s", (mem["id"],))
+    changed = cur.execute(
+        "UPDATE memories SET status='archived' WHERE id=%s AND status=%s"
+        " AND status NOT IN ('archived','tombstoned') RETURNING id",
+        (mem["id"], mem["status"]),
+    ).fetchone()
+    if changed is None:
+        return
     _record(cur, settings, principal, "REJECT", mem, details)
 
 
@@ -497,6 +535,9 @@ def supersede(cur, settings, principal: Principal, old: dict[str, Any], *,
               successor_id: str, invalid_at: datetime) -> None:
     """Close the validity window and link the successor (doc 03 §3):
     content is never edited on contradiction (ADR-0001)."""
+    old = _live_row(cur, old)
+    if old is None:
+        return
     old_id = str(old["id"])
     cur.execute(
         "UPDATE memories SET status='deprecated', invalid_at=%s, superseded_by=%s"
@@ -508,6 +549,7 @@ def supersede(cur, settings, principal: Principal, old: dict[str, Any], *,
         " VALUES (%s,'memory',%s) ON CONFLICT DO NOTHING",
         (successor_id, old_id),
     )
+    source_access.inherit(cur, successor_id, parents=[old_id])
     _record(cur, settings, principal, "SUPERSEDE", old,
             {"superseded_by": successor_id, "invalid_at": invalid_at.isoformat()})
 
@@ -516,6 +558,9 @@ def close_validity(cur, settings, principal: Principal, mem: dict[str, Any], *,
                    invalid_at: datetime, details: dict[str, Any]) -> None:
     """keep_both (doc 07 §2): the memory stays active but describes a fact
     that ended (doc 03 preamble), so it leaves current recall."""
+    mem = _live_row(cur, mem)
+    if mem is None:
+        return
     cur.execute("UPDATE memories SET invalid_at=%s WHERE id=%s", (invalid_at, mem["id"]))
     _record(cur, settings, principal, "CONFIRM", mem,
             {**details, "invalid_at": invalid_at.isoformat()})
@@ -524,6 +569,9 @@ def close_validity(cur, settings, principal: Principal, mem: dict[str, Any], *,
 def deprecate(cur, settings, principal: Principal, mem: dict[str, Any], *,
               successor_id: str) -> None:
     """A duplicate merged into a consolidated successor (doc 07 §2)."""
+    mem = _live_row(cur, mem)
+    if mem is None:
+        return
     cur.execute(
         "UPDATE memories SET status='deprecated', superseded_by=%s WHERE id=%s",
         (successor_id, mem["id"]),
@@ -535,6 +583,9 @@ def forget(cur, settings, principal: Principal, mem: dict[str, Any], *, mode: st
            reason: str, via: str | None = None) -> str:
     """memory_forget enacted (doc 03 §6): FORGET is the intent event; then
     archive, or tombstone. Returns the status the memory ends in."""
+    mem = _live_row(cur, mem)
+    if mem is None:
+        return "tombstoned"
     details = {"mode": mode, "reason": reason, "from": mem["status"]}
     if via:
         details["via"] = via
@@ -552,11 +603,20 @@ def tombstone(cur, settings, principal: Principal, mem: dict[str, Any], **detail
     """Hard forget: content, embedding and (via the generated column) tsv
     physically go; a content-free TOMBSTONE event keeps the audit chain
     intact. `details` names why (a reason, or an erasure's legal basis)."""
-    cur.execute(
+    changed = cur.execute(
         "UPDATE memories SET status='tombstoned', content='', content_embedding=NULL"
-        " WHERE id=%s",
+        " WHERE id=%s AND (status <> 'tombstoned' OR content <> ''"
+        " OR content_embedding IS NOT NULL) RETURNING id",
         (mem["id"],),
-    )
+    ).fetchone()
+    cur.execute("UPDATE memory_provenance SET justification='' WHERE memory_id=%s"
+                " AND justification <> ''", (mem["id"],))
+    cur.execute("UPDATE contradiction_queue SET note=NULL WHERE note IS NOT NULL"
+                " AND (challenger_id=%s OR contradicted_id=%s)", (mem["id"], mem["id"]))
+    cur.execute("UPDATE quarantine_items SET note=NULL WHERE memory_id=%s AND note IS NOT NULL",
+                (mem["id"],))
+    if changed is None:
+        return
     _record(cur, settings, principal, "TOMBSTONE", mem, {"from": mem["status"], **details})
 
 

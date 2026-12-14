@@ -93,6 +93,11 @@ Semantics:
 - **`route`** decouples "what the agent asked" from "where it lands": policy, not the agent, decides that preference-facts go to subject scopes. Route targets are `source` (the source episode's scope, the default), `subject`, `module` (the touched module scope, fallback project — [ADR-0009](adr/0009-module-scope-family.md)/[ADR-0013](adr/0013-dev-time-routing-defaults.md)), and `agent` (the writing agent's private scope). The agent's requested scope can only be narrowed by routing, never broadened — with one named exception: dev-time `codebase_convention` observations route *outward* from the private `devsession` container to the touched `module` scope, the deliberate sharing carve-out of [ADR-0013](adr/0013-dev-time-routing-defaults.md).
 - **Categories** are the vocabulary shared with `memories.categories` — assigned at extraction by the classifier ([doc 06 §4](06-audit-privacy-security.md)), matched by policy. The org layer owns the category taxonomy.
 
+The personal [IDE surface](adr/0012-dev-time-agent-surface.md) uses the
+[administrative path mapping](adr/0010-module-boundary-detection.md) for
+module routing. The resulting memory has one scope
+([ADR-0002](adr/0002-single-scope-per-memory.md)).
+
 ## 2. Evaluation
 
 Write pipeline (every `memory_remember`, background-extraction batch, and scope promotion):
@@ -125,6 +130,8 @@ Scope promotion ([doc 03 §4](03-lifecycle.md)) is evaluated as a *write into th
 
 The two monorepo crossings and their tuple-based confirmers are recorded in [ADR-0011](adr/0011-module-promotion-crossings.md); policy documents may tighten (never loosen) them via the `to_module_scope` / `to_project_scope` keys (§1). The confirmation itself is an event (`CONFIRM`, actor = the human), and the promoted memory's provenance `activity` records the `policy_decision_id` — the full chain "who allowed this to be shared and under which rule" is reconstructible.
 
+Approval checks the requester's current access, break-glass status, and applicable policy before enacting a pending write or promotion. Each pending action can be resolved once. The pending queue shows prompts to eligible confirmers and auditors.
+
 ## 4. Access policy (reads & enrollment)
 
 Two layers, evaluated in order, both *before* retrieval scoring ([doc 04 §3](04-agent-interface.md)):
@@ -154,6 +161,8 @@ readable(S) =  enrolled(agent, S)                       -- reader_agent on S or 
 
 The **intersection rule** implements the source-visibility invariant ([doc 01 §3.2](01-concepts-and-scopes.md)): an agent enrolled org-wide still cannot recall channel-scoped memories for a user who isn't in that channel. Membership for surface containers is checked at retrieval time — against a near-real-time sync of surface membership (with the surface's own API as the authority for cache-miss/verification). Membership *changes* invalidate nothing at rest; they simply change what the next read returns. Syncing surfaces heartbeat a per-surface watermark after each cycle; retrieval enforces the [doc 07 §5](07-operations.md) staleness bound against it (membership authored directly in the service has no sync to go stale).
 
+Each scope uses the watermark of its stored surface, including scopes brought into a cross-surface flow. Only an org owner or system principal can create scopes and change enrollment through the platform API.
+
 Subject scopes: `owner` (the subject) always reads; agents need `reader_agent` enrollment *and* the subject's user-preference layer not opting out; other humans read only via audit/DSAR roles.
 
 ### 4.2 Attribute rules — the read-side conditions
@@ -164,6 +173,14 @@ Applied to the candidate scope set and to individual memories:
 - `trust_floor` per read context — high-stakes flows (an agent about to take an action) can require `trust_score ≥ 0.7` and `status ≠ staged`;
 - category deny-lists per surface (e.g. nothing categorized `hr_confidential` is ever retrievable by non-HR agents);
 - `as_of`/history queries require an elevated audit role — time travel is an audit feature, not an agent feature.
+
+Agent lookups by memory ID and scope inventory apply the same trust, sensitivity, and category gates. The subject inventory remains available to the subject and auditors for data access requests ([doc 06 §2](06-audit-privacy-security.md)). Delegated agent inspection still enforces the agent's read gates.
+
+Recheck all additional source requirements before retrieval, inspection and write-time
+comparisons ([ADR-0024](adr/0024-source-visibility.md)). A matching memory can
+only be reinforced or superseded through a scope the caller can write. Current
+retrieval and agent delivery exclude expired rows even between cleanup passes.
+The audit-only historical view retains its separate time semantics.
 
 Those four are **gates**: they decide what may be retrieved at all, and they compose strictest-wins like every other axis here. The `read.weights` block is the other half of §1's `read:` section and is **not** a gate — the [doc 04 §3](04-agent-interface.md) exponents only reorder what the gates already permitted, so "strictest" has no meaning for them and they compose differently: the org layer's weights are final, and below org the narrowest layer that sets a weight wins ([ADR-0018](adr/0018-retrieval-weights-are-policy.md)). Weights can never widen a read; a policy that wants staged memories out of a high-stakes context sets `include_staged: false`, not `weights.status: 0`.
 

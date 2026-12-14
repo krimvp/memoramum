@@ -23,12 +23,29 @@ The runtime shape of the service: the background machinery ("memory itself shoul
                        └────────────────────────────────────────────┘
 ```
 
-- **Ingestion** subscribes to surface event streams and registers episodes (refs always, verbatim by policy). It also feeds the **membership sync** used by retrieval-time access checks ([doc 05 §4](05-policy.md)).
+- **Ingestion** is a platform integration outside the packaged service. It subscribes to surface event streams and registers episodes (refs always, verbatim by policy). It also feeds the **membership sync** used by retrieval-time access checks ([doc 05 §4](05-policy.md)).
 - **Dev-time registration** — the personal `surface:ide` ([ADR-0012](adr/0012-dev-time-agent-surface.md)) has no platform-side subscriber; its MCP client pushes episodes directly via `memory_observe` ([doc 04 §1](04-agent-interface.md)) rather than through webhook-subscribed ingestion. Same write pipeline, lower `dev_observation` trust base.
-- **API core** is the single enforcement point: both facades route through it; nothing reaches Postgres except through it (plus RLS as defense-in-depth). REST callers authenticate with principal-bound bearer tokens ([ADR-0014](adr/0014-bearer-token-rest-auth.md)); MCP sessions get their principal pair from the launching surface integration ([ADR-0005](adr/0005-standalone-service-mcp.md)) or — connecting remotely over streamable HTTP — from the same bearer tokens, with the flow asserted per request ([ADR-0015](adr/0015-remote-mcp-streamable-http.md)).
+- **API core** is the single enforcement point: both facades route through it. The runtime role has restricted grants. Database row-level security remains a possible additional control. REST callers authenticate with principal-bound bearer tokens ([ADR-0014](adr/0014-bearer-token-rest-auth.md)); MCP sessions get their principal pair from the launching surface integration ([ADR-0005](adr/0005-standalone-service-mcp.md)) or — connecting remotely over streamable HTTP — from the same bearer tokens, with the flow asserted per request ([ADR-0015](adr/0015-remote-mcp-streamable-http.md)).
 - **Extraction workers** implement `agent_observed` learning: debounced background reflection over recent episodes per scope (the LangMem `ReflectionExecutor` pattern — accumulate, cancel-and-reschedule on new activity, run at conversation-lull; default debounce 30 min, cap 4 h). Extraction proposes candidates through the same write pipeline as any agent — policy applies identically.
 - **Consolidator** — §2.
-- **Sweeps** — scheduled jobs for decay scoring, TTL/archival, erasure verification.
+- **Sweeps** — the consolidator runs decay and TTL/archival jobs. Logical erasure verification runs within the erasure request.
+
+### Hosted runtime
+
+Use the [deployment guide](../deploy/README.md) for the single-organization
+stack. A one-shot migration job precedes separate REST, streamable HTTP MCP and
+worker processes ([ADR-0022](adr/0022-hosted-runtime.md)). Both HTTP facades
+require explicit production credentials. Delegation needs an exact grant
+([ADR-0020](adr/0020-fail-closed-hosted-authentication.md)). Keep stdio for
+trusted local launchers. Separate organizations need separate deployments.
+
+A scheduled worker checks extraction every minute and consolidation daily by
+default. Each successful job advances its own database schedule. Extraction
+commits a scope's outputs and per-episode receipts in the same transaction
+([ADR-0023](adr/0023-atomic-extraction-receipts.md)). Disabled extraction leaves
+the backlog untouched. Hosted defaults use lexical and literal search, exact
+matching and regex PII analysis. Embeddings, extraction and reflection need
+production providers. Test stand-ins are refused in production.
 
 ## 2. The consolidator
 
@@ -51,11 +68,11 @@ Decision recorded in [ADR-0004](adr/0004-postgres-reference-stack.md); summary:
 
 | Concern | Choice | Why |
 |---|---|---|
-| Primary store | **Postgres 16+ with pgvector and pg_trgm** | Memories, episodes, events, scopes, policy in *one transactional store*: a write + its provenance + its event commit atomically. HNSW + tsvector + trigram give all three retrieval legs natively ([doc 04 §3](04-agent-interface.md), [ADR-0017](adr/0017-literal-retrieval-leg.md)). RLS as defense-in-depth under the API core. Single-org scale (≤ low millions of memories, ≤ thousands of QPS reads) is comfortably inside Postgres territory. |
-| Queue | any boring queue (SQS / Postgres-based) | Debounce and sweeps need at-least-once + delay, nothing exotic. |
+| Primary store | **Postgres 16+ with pgvector and pg_trgm** | Memories, episodes, events, scopes, policy in *one transactional store*: a write + its provenance + its event commit atomically. HNSW + tsvector + trigram give all three retrieval legs natively ([doc 04 §3](04-agent-interface.md), [ADR-0017](adr/0017-literal-retrieval-leg.md)). Validate throughput and index selectivity at the expected corpus size. |
+| Queue | Postgres schedule and extraction receipts | Polling, per-job locking and retry without an external broker. |
 | Policy engine | in-service evaluation over policy tables | ReBAC tables kept SpiceDB/OpenFGA-isomorphic; OPA sidecar as documented escape hatch ([doc 05 §2](05-policy.md), §4). |
 | Facades | MCP server (stdio + streamable HTTP) + REST | [ADR-0005](adr/0005-standalone-service-mcp.md), [ADR-0015](adr/0015-remote-mcp-streamable-http.md). |
-| Contradiction judge | System One `choice` question (`MEMORAMUM_JUDGE=jev`, key in `TYPESAFE_API_KEY`); deterministic dev judges otherwise | One ~0.5 s call per candidate with neighbors, calibrated probabilities instead of a written verdict, gated at 0.8 confidence, fails closed to `unrelated` ([doc 03 §3](03-lifecycle.md), [ADR-0019](adr/0019-system-one-contradiction-judge.md)). The service refuses to start without the key rather than failing at write time. |
+| Contradiction judge | System One `choice` question (`MEMORAMUM_JUDGE=jev`, key in `TYPESAFE_API_KEY`); exact matching by default | One ~0.5 s call per candidate with neighbors, calibrated probabilities instead of a written verdict, gated at 0.8 confidence, fails closed to `unrelated` ([doc 03 §3](03-lifecycle.md), [ADR-0019](adr/0019-system-one-contradiction-judge.md)). The service refuses to start without the key rather than failing at write time. |
 
 **One operational note on the vector leg.** Every retrieval is filtered — by scope chain, status, trust floor ([doc 04 §3](04-agent-interface.md)) — and an HNSW scan applies those filters *after* the index walk, so a selective chain can exhaust the candidate list before it fills K and the leg silently under-returns. The deployment raises `hnsw.ef_search` for retrieval queries and, where the pgvector build offers it, turns on iterative index scans so the walk continues until enough rows survive the filter. This is recall of the index, not of the ranking: the [ADR-0016](adr/0016-absolute-relevance-admission.md) distance ceiling still decides what is relevant enough to keep.
 
@@ -71,6 +88,13 @@ Decision recorded in [ADR-0004](adr/0004-postgres-reference-stack.md); summary:
 
 ## 4. Observability & SLOs
 
+REST and MCP expose minimal `GET /livez` and `GET /readyz` responses.
+Readiness requires a writable database, migrations, extensions and runtime
+grants. Each process emits JSON completion logs. Configure OTLP HTTP/protobuf
+for request and job traces, counts and duration histograms
+([ADR-0021](adr/0021-operational-telemetry.md)). Alert on failing readiness,
+error rates, latency and overdue `worker_schedule.last_success_at` values.
+
 **Metrics that matter** (beyond standard service health) — computed from the store rather than from process counters, and served as one snapshot at `GET /v1/metrics` ([doc 04 §5](04-agent-interface.md); decision recorded in [ADR-0008](adr/0008-metrics-from-the-store.md)):
 
 - *Retrieval quality*: recall-into-context rate that gets reinforced (useful-read ratio); staged-tier precision (fraction of staged memories eventually promoted vs archived — the health of the extraction pipeline); contradiction-queue depth and age.
@@ -79,7 +103,7 @@ Decision recorded in [ADR-0004](adr/0004-postgres-reference-stack.md); summary:
 - *Audit/compliance*: event-log lag, erasure-pipeline completion time (SLO: enumerate < 1 h, complete < 72 h), attestation coverage.
 - *Cost*: consolidator tokens per scope; embedding volume; READ-event write amplification ([ADR-0006](adr/0006-log-reads.md) mitigations: batch per delivery, partition by month).
 
-**SLO sketch**: context-block assembly p95 < 300 ms; `memory_recall` p95 < 500 ms; write-pipeline (with classification) p95 < 2 s (staging is async-tolerant); event durability = transactional with the write (no fire-and-forget audit).
+**Proposed targets** (validate against the deployment workload before committing to SLOs): context-block assembly p95 < 300 ms; `memory_recall` p95 < 500 ms; write-pipeline (with classification) p95 < 2 s (staging is async-tolerant); event durability = transactional with the write (no fire-and-forget audit).
 
 ## 5. Failure modes
 

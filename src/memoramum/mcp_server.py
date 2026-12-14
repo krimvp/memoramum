@@ -24,10 +24,9 @@ name raw scope ids — they describe nothing; the launcher already did
 **streamable HTTP** — the central deployment's endpoint: harnesses
 connect remotely instead of spawning anything. The bearer token — the
 same principal-bound MEMORAMUM_API_TOKENS as the REST facade
-(ADR-0014) — names the actor; `on_behalf_of` and the flow ride
-per-request `X-Memoramum-*` headers set by the connecting harness, the
-same trust stdio extends to the launcher's environment. Stateless: any
-replica serves any call.
+(ADR-0014) — names the actor. The connecting harness supplies `on_behalf_of`
+and the flow in per-request `X-Memoramum-*` headers. Production requires
+an explicit grant for each delegation (ADR-0020). Any replica serves any call.
 
     MEMORAMUM_MCP_TRANSPORT=http MEMORAMUM_MCP_HOST=0.0.0.0 \\
     MEMORAMUM_API_TOKENS=agent:sage=S3CRET \\
@@ -36,22 +35,34 @@ replica serves any call.
 
 from __future__ import annotations
 
+import asyncio
 import functools
-import json
 import os
 from datetime import datetime
-from typing import Callable
+from typing import Any, Callable, Literal
 
 import psycopg
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from psycopg_pool import PoolTimeout
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
 
-from .config import Settings, resolve_bearer_actor, settings_from_env
+from .config import Settings, settings_from_env, valid_http_host
 from .db import make_pool
-from .principals import Flow, Principal, PrincipalError
+from .http_auth import (
+    ACTOR_SCOPE_KEY,
+    IdentityDenied,
+    authenticate,
+    request_identity,
+    single_header,
+)
 from .policy import PolicyUnavailable
+from .principals import Flow, Principal, PrincipalError
+from .runtime import ServiceRuntime
 from .service import MemoryService
+from .telemetry import HTTPTelemetryMiddleware, configure_logging
 
 PROMPT_CONTRACT = """\
 You have a memory service (Memoramum). Use it under this contract:
@@ -96,11 +107,13 @@ def _degrades(fn):
     and says so, it never guesses."""
 
     @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
+    async def wrapper(*args, **kwargs):
         try:
-            return fn(*args, **kwargs)
-        except (psycopg.OperationalError, PoolTimeout, PolicyUnavailable) as e:
-            return {"unavailable": True, "reason": str(e),
+            # FastMCP otherwise executes synchronous tools on the event loop.
+            # to_thread propagates the per-request principal and flow context.
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except (psycopg.OperationalError, PoolTimeout, PolicyUnavailable):
+            return {"unavailable": True, "reason": "memory service unavailable (doc 07 §5)",
                     "say": "I can't check my memory right now."}
 
     return wrapper
@@ -114,7 +127,7 @@ def _register(mcp: FastMCP, service: MemoryService, resolve: Resolver) -> None:
     def memory_remember(
         content: str,
         kind: str = "semantic",
-        origin_kind: str = "explicit_user_ask",
+        origin_kind: Literal["explicit_user_ask", "llm_inferred"] = "llm_inferred",
         subjects: list[str] | None = None,
         categories: list[str] | None = None,
         justification: str = "",
@@ -232,8 +245,8 @@ def _register(mcp: FastMCP, service: MemoryService, resolve: Resolver) -> None:
         provenance, event digest), subject (everything known about a
         principal, e.g. 'user:dana'), or scope (a scope's inventory). This is
         how "what do you know about me?" gets answered in-surface."""
-        principal, _ = resolve()
-        return service.status(principal, memory_id=memory_id, subject=subject, scope=scope)
+        principal, flow = resolve()
+        return service.status(principal, memory_id=memory_id, subject=subject, scope=scope, flow=flow)
 
     @mcp.prompt()
     def prompt_contract() -> str:
@@ -253,46 +266,50 @@ def _split(header: str) -> tuple[str, ...]:
 
 
 def build_remote_server(service: MemoryService, settings: Settings) -> FastMCP:
-    """The streamable-HTTP shape (ADR-0015): one central endpoint, the
-    principal pair and flow resolved per request. The token-bound actor is
-    stashed on the ASGI scope by _BearerAuthMiddleware; `on_behalf_of` and
-    the flow are caller-asserted headers — the same trust stdio extends to
-    the launcher's environment variables."""
+    """Build the authenticated streamable-HTTP server (ADR-0015, ADR-0020)."""
+    settings.validate_http(mcp=True)
     if settings.mcp_allowed_hosts:
         security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=list(settings.mcp_allowed_hosts),
         )
     elif settings.api_tokens:
-        # Rebinding needs a browser to relay calls, and a browser cannot
-        # attach the bearer token; Host stays the deployment edge's concern.
+        # Preserve the development behavior for authenticated local harnesses.
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     else:
         security = None    # dev-mode shim: the SDK's loopback-only default
-    mcp = FastMCP("memoramum", stateless_http=True, transport_security=security)
+
+    class RemoteMCP(FastMCP):
+        def streamable_http_app(self):
+            app = super().streamable_http_app()
+            app.add_middleware(_BearerAuthMiddleware, settings=settings)
+            return app
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]):
+            try:
+                return await super().call_tool(name, arguments)
+            except ToolError:
+                if settings.is_production:
+                    raise ToolError("tool request failed") from None
+                raise
+
+    mcp = RemoteMCP("memoramum", stateless_http=True, transport_security=security)
 
     def resolve() -> tuple[Principal, Flow]:
         request = mcp.get_context().request_context.request
         if request is None:
             raise PrincipalError("no HTTP request context to resolve a principal from")
         headers = request.headers
-        token_actor = request.scope.get("memoramum.actor")
-        asserted = headers.get("x-memoramum-actor")
-        if token_actor and asserted and asserted != token_actor:
-            raise PrincipalError(
-                f"X-Memoramum-Actor {asserted!r} does not match the token's principal"
-            )
-        actor = token_actor or asserted
-        if actor is None:
-            raise PrincipalError("no principal: dev mode requires X-Memoramum-Actor")
-        principal = Principal(actor, headers.get("x-memoramum-on-behalf-of") or None)
+        principal = request.scope.get("memoramum.principal")
+        if principal is None:
+            principal = request_identity(headers, settings, request.scope.get(ACTOR_SCOPE_KEY))
         flow = Flow(
-            surface=headers.get("x-memoramum-surface"),
-            container=headers.get("x-memoramum-container"),
-            participants=_split(headers.get("x-memoramum-participants", "")),
-            session_id=headers.get("x-memoramum-session"),
-            project=headers.get("x-memoramum-project") or None,
-            touched_paths=_split(headers.get("x-memoramum-touched-paths", "")),
+            surface=single_header(headers, "x-memoramum-surface"),
+            container=single_header(headers, "x-memoramum-container"),
+            participants=_split(single_header(headers, "x-memoramum-participants") or ""),
+            session_id=single_header(headers, "x-memoramum-session"),
+            project=single_header(headers, "x-memoramum-project") or None,
+            touched_paths=_split(single_header(headers, "x-memoramum-touched-paths") or ""),
         )
         return principal, flow
 
@@ -301,53 +318,56 @@ def build_remote_server(service: MemoryService, settings: Settings) -> FastMCP:
 
 
 class _BearerAuthMiddleware:
-    """ADR-0014 at the MCP door: a missing or unknown bearer token is
-    refused with HTTP 401 before any JSON-RPC processing; the token-bound
-    actor rides the ASGI scope so per-call resolution never re-derives
-    identity from a raw credential. With no tokens configured this is a
-    pass-through — the dev-mode header shim applies (loopback only)."""
+    """Authenticate MCP HTTP requests before JSON-RPC processing."""
 
-    def __init__(self, app, api_tokens: tuple[tuple[str, str], ...]):
+    def __init__(self, app, settings: Settings):
         self.app = app
-        self.api_tokens = api_tokens
+        self.settings = settings
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not self.api_tokens:
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        authorization = ""
-        for name, value in scope.get("headers", []):
-            if name == b"authorization":
-                authorization = value.decode("latin-1")
+        headers = Headers(scope=scope)
         try:
-            actor = resolve_bearer_actor(self.api_tokens, authorization)
-        except LookupError as e:
-            return await self._refuse(send, str(e))
-        scope = dict(scope)
-        scope["memoramum.actor"] = actor
-        await self.app(scope, receive, send)
-
-    @staticmethod
-    async def _refuse(send, detail: str) -> None:
-        body = json.dumps({"detail": detail}).encode()
-        await send({
-            "type": "http.response.start", "status": 401,
-            "headers": [(b"content-type", b"application/json"),
-                        (b"www-authenticate", b"Bearer"),
-                        (b"content-length", str(len(body)).encode())],
-        })
-        await send({"type": "http.response.body", "body": body})
+            actor = authenticate(headers, self.settings)
+            scope = {**scope, ACTOR_SCOPE_KEY: actor}
+            if self.settings.is_production:
+                # The SDK enforces the allowlist. Reject ambiguous Host and
+                # Origin values before passing them to its wildcard matcher.
+                host = single_header(headers, "host")
+                allowed = self.settings.mcp_allowed_hosts
+                if (host is None or not valid_http_host(host)
+                        or (host not in allowed and not any(
+                            entry.endswith(":*") and host.startswith(entry[:-1])
+                            for entry in allowed))):
+                    return await JSONResponse({"detail": "invalid host"}, 421)(scope, receive, send)
+                if single_header(headers, "origin") is not None:
+                    return await JSONResponse({"detail": "origin is not allowed"}, 403)(scope, receive, send)
+                scope["memoramum.principal"] = request_identity(headers, self.settings, actor)
+        except LookupError as exc:
+            response = JSONResponse({"detail": str(exc)}, 401, headers={"WWW-Authenticate": "Bearer"})
+        except IdentityDenied as exc:
+            response = JSONResponse({"detail": str(exc)}, 403)
+        except PrincipalError as exc:
+            response = JSONResponse({"detail": str(exc)}, 400)
+        else:
+            return await self.app(scope, receive, send)
+        await response(scope, receive, send)
 
 
 def create_mcp_app(service: MemoryService | None = None, settings: Settings | None = None):
     """The remote facade as an ASGI app (mounted at /mcp), auth included."""
-    settings = settings or settings_from_env()
+    settings = settings or getattr(service, "settings", None) or settings_from_env()
+    settings.validate_http(mcp=True)
     svc = service or MemoryService(make_pool(settings.database_url), settings)
-    return _BearerAuthMiddleware(
-        build_remote_server(svc, settings).streamable_http_app(), settings.api_tokens
-    )
+    app = build_remote_server(svc, settings).streamable_http_app()
+    app.add_middleware(ServiceRuntime, pool=svc.pool, owns_pool=service is None)
+    app.add_middleware(HTTPTelemetryMiddleware, component="mcp")
+    return app
 
 
 def main() -> None:
+    configure_logging()
     settings = settings_from_env()
     transport = os.environ.get("MEMORAMUM_MCP_TRANSPORT", "stdio")
 
@@ -361,7 +381,8 @@ def main() -> None:
                 "refusing to bind beyond loopback without MEMORAMUM_API_TOKENS — "
                 "the dev-mode shim trusts asserted principals (ADR-0014, ADR-0015)"
             )
-        uvicorn.run(create_mcp_app(settings=settings), host=host, port=port)
+        uvicorn.run(create_mcp_app(settings=settings), host=host, port=port,
+                    log_config=None, access_log=False)
         return
     if transport != "stdio":
         raise SystemExit(f"unknown MEMORAMUM_MCP_TRANSPORT {transport!r}: expected stdio or http")
@@ -377,5 +398,8 @@ def main() -> None:
         project=os.environ.get("MEMORAMUM_PROJECT") or None,
         touched_paths=_split(os.environ.get("MEMORAMUM_TOUCHED_PATHS", "")),
     )
-    service = MemoryService(make_pool(settings.database_url), settings)
-    build_server(service, principal, flow).run()
+    pool = make_pool(settings.database_url)
+    try:
+        build_server(MemoryService(pool, settings), principal, flow).run()
+    finally:
+        pool.close()
