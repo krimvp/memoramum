@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
-from . import erasure, scopes
+from . import erasure, pii, retention, scopes
 from .model_provider import (
     EVIDENCE_PROMPT, MAX_SOURCES, OpenAIEndpoint, bounded_sources, validate_proposal,
 )
@@ -190,13 +190,15 @@ class ExtractionWorker:
 
     def _process_scope(self, scope_id: str, conn) -> dict:
         cur = conn.cursor()
+        days = retention.settings_from_env().raw_episode_days
         batch_limit = MAX_SOURCES if isinstance(self.extractor, OpenAIExtractor) else None
         episodes = cur.execute(
             "SELECT e.* FROM episodes e"
             " WHERE e.scope_id = %s AND e.content IS NOT NULL"
             " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
+            " AND (%s = 0 OR e.recorded_at > clock_timestamp() - make_interval(days => %s))"
             " ORDER BY e.occurred_at, e.id LIMIT %s",
-            (scope_id, batch_limit),
+            (scope_id, days, days, batch_limit),
         ).fetchall()
         scope = cur.execute("SELECT * FROM scopes WHERE id=%s", (scope_id,)).fetchone()
         agent = self._responsible_agent(cur, scope_id)
@@ -205,7 +207,16 @@ class ExtractionWorker:
         result: dict = {"episodes": len(episodes), "proposed": []}
         if not episodes:
             return result  # another run or an erasure already drained this scope
-        if agent is None:
+        # Re-screen legacy excerpts written before production intake screening.
+        # Receipt these skips so a sensitive row cannot starve the next batch.
+        batch = episodes
+        if self.settings.is_production:
+            episodes = [e for e in batch if pii.screen_raw_content(
+                self.svc.analyzer, e["content"]
+            ) is not None]
+        if not episodes:
+            result["skipped"] = "sensitive excerpts omitted"
+        elif agent is None:
             # No agent is enrolled to write here: nothing may be learned
             # (default deny); receipts still commit — these episodes
             # are not owed a retry.
@@ -246,11 +257,11 @@ class ExtractionWorker:
             " ON CONFLICT (scope_id) DO UPDATE"
             " SET processed_through = greatest(extraction_state.processed_through,"
             " excluded.processed_through), last_run_at = now()",
-            (scope_id, max(e["recorded_at"] for e in episodes)),
+            (scope_id, max(e["recorded_at"] for e in batch)),
         )
         cur.executemany(
             "INSERT INTO extraction_receipts (episode_id, extractor_version) VALUES (%s,%s)",
-            [(e["id"], self.extractor.version) for e in episodes],
+            [(e["id"], self.extractor.version) for e in batch],
         )
         return result
 

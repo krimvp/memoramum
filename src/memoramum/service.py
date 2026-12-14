@@ -82,6 +82,9 @@ class MemoryService:
         with self.pool.connection() as conn:
             cur = conn.cursor()
             self._require_platform_admin(cur, principal)
+            if (self.settings.is_production and kw.get("family") == "org"
+                    and kw.get("scope_id") != self.settings.org_scope_id):
+                raise AccessDenied("the database belongs to another organization")
             return _plain(scopes.create_scope(cur, **kw))
 
     def set_relation(

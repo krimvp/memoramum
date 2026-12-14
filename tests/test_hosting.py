@@ -75,7 +75,7 @@ def test_probe_lifetimes_and_correlation(factory, svc, monkeypatch):
 @pytest.mark.parametrize("factory", [create_app, create_mcp_app])
 def test_shutdown_closes_owned_pool(factory, pool, monkeypatch):
     owned = make_pool(TEST_DB)
-    monkeypatch.setattr(f"{factory.__module__}.make_pool", lambda _url: owned)
+    monkeypatch.setattr(f"{factory.__module__}.make_pool", lambda _url, **_kw: owned)
     with TestClient(factory(settings=Settings(database_url=TEST_DB))) as client:
         assert client.get("/readyz").status_code == 200
     assert owned.closed

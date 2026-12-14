@@ -136,6 +136,12 @@ def test_model_providers_use_policy_and_persist_provenance(endpoint, svc, pool):
         "The amethyst rollback review caught a missing index.",
         "An amethyst rollback reviewer found a failing health check.",
     )}
+    expired = models.remember(
+        SAGE_FOR_DANA, flow, content="Expired information about releases.", kind="episodic",
+        origin_kind="explicit_user_ask",
+    )["memory_id"]
+    with pool.connection() as conn:
+        conn.execute("UPDATE memories SET expires_at=now() WHERE id=%s", (expired,))
     reflected, = [item for item in Consolidator(models).reflect(now) if item["scope_id"] == scope]
     assert reflected["decision"] == "allow"
     status = models.status(SYSTEM, memory_id=reflected["memory_id"])

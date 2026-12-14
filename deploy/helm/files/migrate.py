@@ -18,7 +18,7 @@ def main():
             current_user = conn.execute("SELECT current_user").fetchone()[0]
             if current_user == runtime_role:
                 raise SystemExit("migration requires a schema owner distinct from the runtime role")
-        applied = migrate(url)
+        applied = migrate(url, org_scope_id=os.environ["MEMORAMUM_ORG_SCOPE"])
         with psycopg.connect(url) as conn:
             for statement in (
                 "GRANT USAGE ON SCHEMA public TO {}",
@@ -26,7 +26,7 @@ def main():
                 "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}",
                 "REVOKE UPDATE, DELETE ON TABLE public.memory_events FROM {}",
                 "REVOKE UPDATE, DELETE ON TABLE public.privacy_retention_receipts FROM {}",
-                "REVOKE INSERT, UPDATE, DELETE ON TABLE public.schema_migrations FROM {}",
+                "REVOKE INSERT, UPDATE, DELETE ON TABLE public.schema_migrations, public.deployment_identity FROM {}",
             ):
                 conn.execute(sql.SQL(statement).format(role))
     except psycopg.Error as error:

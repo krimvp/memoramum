@@ -14,6 +14,10 @@ RUN /opt/build/bin/pip wheel --no-cache-dir --no-build-isolation --no-deps --whe
     && pip check
 
 FROM ${PYTHON_IMAGE} AS runtime
+# Apply Debian point fixes published since the Python image was built.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade \
+    && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 10001 memoramum \
     && useradd --system --uid 10001 --gid memoramum --no-create-home memoramum
 COPY --from=build /opt/memoramum /opt/memoramum

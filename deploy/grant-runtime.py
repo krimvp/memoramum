@@ -11,6 +11,6 @@ with psycopg.connect(url) as conn:
         GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO memoramum_app;
         REVOKE UPDATE, DELETE ON memory_events FROM memoramum_app;
         REVOKE UPDATE, DELETE ON privacy_retention_receipts FROM memoramum_app;
-        REVOKE INSERT, UPDATE, DELETE ON schema_migrations FROM memoramum_app;
+        REVOKE INSERT, UPDATE, DELETE ON schema_migrations, deployment_identity FROM memoramum_app;
         """
     )

@@ -362,7 +362,7 @@ def create_mcp_app(service: MemoryService | None = None, settings: Settings | No
     """The remote facade as an ASGI app (mounted at /mcp), auth included."""
     settings = settings or getattr(service, "settings", None) or settings_from_env()
     settings.validate_http(mcp=True)
-    svc = service or MemoryService(make_pool(settings.database_url), settings)
+    svc = service or MemoryService(make_pool(settings.database_url, org_scope_id=settings.production_org), settings)
     app = build_remote_server(svc, settings).streamable_http_app()
     app.add_middleware(ServiceRuntime, pool=svc.pool, owns_pool=service is None)
     app.add_middleware(HTTPTelemetryMiddleware, component="mcp")
@@ -401,7 +401,7 @@ def main() -> None:
         project=os.environ.get("MEMORAMUM_PROJECT") or None,
         touched_paths=_split(os.environ.get("MEMORAMUM_TOUCHED_PATHS", "")),
     )
-    pool = make_pool(settings.database_url)
+    pool = make_pool(settings.database_url, org_scope_id=settings.production_org)
     try:
         build_server(MemoryService(pool, settings), principal, flow).run()
     finally:

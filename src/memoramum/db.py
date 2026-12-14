@@ -5,22 +5,34 @@ from __future__ import annotations
 import importlib.resources
 import os
 import sys
-from functools import cache
+from functools import cache, partial
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 
-def _configure(conn: psycopg.Connection) -> None:
+def check_organization(conn, org_scope_id: str | None) -> None:
+    if org_scope_id is None:
+        return
+    with conn.cursor(row_factory=tuple_row) as cur:
+        bound = cur.execute(
+            "SELECT org_scope_id FROM deployment_identity WHERE singleton"
+        ).fetchone()
+        if bound != (org_scope_id,):
+            raise psycopg.OperationalError("database organization mismatch")
+
+
+def _configure(conn: psycopg.Connection, *, org_scope_id: str | None) -> None:
+    check_organization(conn, org_scope_id)
     # Timestamptz values cross both API boundaries as UTC ISO strings, even
     # when the database runs in the operator's local time zone.
     conn.execute("SET TIME ZONE 'UTC'")
     conn.commit()
 
 
-def make_pool(database_url: str) -> ConnectionPool:
+def make_pool(database_url: str, *, org_scope_id: str | None = None) -> ConnectionPool:
     max_size = int(os.getenv("MEMORAMUM_DB_POOL_SIZE", "10"))
     if not 2 <= max_size <= 200:
         raise ValueError("MEMORAMUM_DB_POOL_SIZE must be in [2, 200]")
@@ -36,7 +48,7 @@ def make_pool(database_url: str) -> ConnectionPool:
             "row_factory": dict_row,
             "connect_timeout": options.get("connect_timeout", 5),
         },
-        configure=_configure,
+        configure=partial(_configure, org_scope_id=org_scope_id),
         open=True,
     )
 
@@ -83,7 +95,7 @@ def schema_ready(pool: ConnectionPool) -> bool:
         return False
 
 
-def migrate(database_url: str) -> list[str]:
+def migrate(database_url: str, *, org_scope_id: str | None = None) -> list[str]:
     """Serialize competing deploys, including creation of the migration ledger."""
     applied: list[str] = []
     with psycopg.connect(database_url) as conn:
@@ -103,15 +115,26 @@ def migrate(database_url: str) -> list[str]:
             conn.execute(f.read_text())
             conn.execute("INSERT INTO schema_migrations (name) VALUES (%s)", (f.name,))
             applied.append(f.name)
+        if org_scope_id is not None:
+            if conn.execute(
+                "SELECT 1 FROM scopes WHERE family='org' AND id<>%s LIMIT 1", (org_scope_id,)
+            ).fetchone():
+                raise psycopg.OperationalError("existing organization mismatch")
+            conn.execute(
+                "INSERT INTO deployment_identity (org_scope_id) VALUES (%s) ON CONFLICT DO NOTHING",
+                (org_scope_id,),
+            )
+            check_organization(conn, org_scope_id)
     return applied
 
 
 def main() -> None:
     from .config import settings_from_env
 
-    url = sys.argv[1] if len(sys.argv) > 1 else settings_from_env().database_url
+    settings = settings_from_env()
+    url = sys.argv[1] if len(sys.argv) > 1 else settings.database_url
     try:
-        applied = migrate(url)
+        applied = migrate(url, org_scope_id=settings.production_org)
     except psycopg.Error as error:
         # Never print the DSN or database error details containing row values.
         raise SystemExit(

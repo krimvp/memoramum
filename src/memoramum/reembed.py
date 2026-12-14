@@ -8,6 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .config import settings_from_env
+from .db import check_organization
 from .embedding import Embedder, make_embedder
 from .model_provider import ModelProviderError
 from .retrieval import NOT_QUARANTINED
@@ -90,6 +91,7 @@ def main() -> None:
 
     try:
         with psycopg.connect(settings.database_url, autocommit=True, connect_timeout=5) as conn:
+            check_organization(conn, settings.production_org)
             rebuilt = rebuild_embeddings(conn, embedder, batch_size=args.batch_size)
     except ModelProviderError as exc:
         raise SystemExit(f"re-embedding failed: {exc}") from None

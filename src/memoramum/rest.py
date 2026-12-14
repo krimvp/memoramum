@@ -172,7 +172,7 @@ class FreezeRequest(BaseModel):
 def create_app(service: MemoryService | None = None, settings: Settings | None = None) -> FastAPI:
     settings = settings or getattr(service, "settings", None) or settings_from_env()
     settings.validate_http()
-    svc = service or MemoryService(make_pool(settings.database_url), settings)
+    svc = service or MemoryService(make_pool(settings.database_url, org_scope_id=settings.production_org), settings)
     app = FastAPI(title="memoramum", version="0.1.0",
                   openapi_url=None if settings.is_production else "/openapi.json")
 

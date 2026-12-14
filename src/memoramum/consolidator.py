@@ -209,6 +209,12 @@ def _duplicate_groups(rows: list[dict], judge: lifecycle.Judge):
             yield ids
 
 
+_ELIGIBLE = (
+    f"{_NOT_QUARANTINED} AND m.invalid_at IS NULL"
+    " AND (m.expires_at IS NULL OR m.expires_at > clock_timestamp())"
+)
+
+
 class Consolidator:
     def __init__(self, pipeline: WritePipeline):
         self.pipeline = pipeline
@@ -251,7 +257,7 @@ class Consolidator:
         with self.pipeline.pool.connection() as conn:
             scope_ids = [r["scope_id"] for r in conn.execute(
                 "SELECT m.scope_id FROM memories m"
-                f" WHERE m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
+                f" WHERE m.status IN ('staged','active') AND {_ELIGIBLE}"
                 " GROUP BY m.scope_id HAVING count(*) > 1 ORDER BY m.scope_id",
             ).fetchall()]
         for scope_id in scope_ids:
@@ -262,13 +268,13 @@ class Consolidator:
                 erasure.lock_writes(cur)
                 rows = cur.execute(
                     "SELECT m.id, m.content FROM memories m WHERE m.scope_id=%s"
-                    f" AND m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
+                    f" AND m.status IN ('staged','active') AND {_ELIGIBLE}"
                     " ORDER BY m.recorded_at, m.id", (scope_id,),
                 ).fetchall()
                 for ids in _duplicate_groups(rows, self.pipeline.judge):
                     group = cur.execute(
                         "SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.id=ANY(%s::uuid[])"
-                        f" AND m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
+                        f" AND m.status IN ('staged','active') AND {_ELIGIBLE}"
                         " ORDER BY m.id FOR UPDATE OF m", (scope_id, ids),
                     ).fetchall()
                     if len(group) < 2:
@@ -297,40 +303,45 @@ class Consolidator:
         applies, `consolidated` procedural candidates default to `ask`
         (the builtin org layer), and re-runs deduplicate against the
         previous night's output."""
+        if isinstance(self.reflector, NoneReflector):
+            return []
         proposals: list[dict] = []
         with self.pipeline.pool.connection() as conn:
             cur = conn.cursor()
             scope_rows = cur.execute(
                 "SELECT m.scope_id, s.surface FROM memories m JOIN scopes s ON s.id = m.scope_id"
                 " WHERE m.kind='episodic' AND m.status IN ('staged','active')"
-                f" AND {_NOT_QUARANTINED}"
+                f" AND {_ELIGIBLE}"
                 " GROUP BY m.scope_id, s.surface HAVING count(*) >= %s ORDER BY m.scope_id",
                 (self.settings.reflection_min_cluster,),
             ).fetchall()
-            clusters = []
-            batch_limit = MAX_SOURCES if isinstance(self.reflector, OpenAIReflector) else None
-            ordering = "m.recorded_at DESC, m.id" if batch_limit else "m.recorded_at"
-            for sr in scope_rows:
+        batch_limit = MAX_SOURCES if isinstance(self.reflector, OpenAIReflector) else None
+        ordering = "m.recorded_at DESC, m.id" if batch_limit else "m.recorded_at"
+        for sr in scope_rows:
+            with self.pipeline.pool.connection() as conn:
+                cur = conn.cursor()
+                erasure.lock_writes(cur)
                 rows = cur.execute(
                     "SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.kind='episodic'"
-                    f" AND m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
+                    f" AND m.status IN ('staged','active') AND {_ELIGIBLE}"
                     f" ORDER BY {ordering} LIMIT %s",
                     (sr["scope_id"], batch_limit),
                 ).fetchall()
-                clusters.append((sr, self.reflector.reflect(rows)))
-        for sr, candidates in clusters:
-            flow = Flow(surface=sr["surface"], container=sr["scope_id"],
-                        session_id=f"reflection:{sr['scope_id']}")
-            for cand in candidates:
-                verdict = self.pipeline.remember(
-                    CONSOLIDATOR, flow, content=cand.content, kind=cand.kind,
-                    origin_kind="consolidated", subjects=list(cand.subjects),
-                    categories=list(cand.categories), justification=cand.justification,
-                    source_memory_ids=list(cand.source_memory_ids),
-                )
-                proposals.append({"scope_id": sr["scope_id"], "content": cand.content,
-                                  "decision": verdict["decision"],
-                                  "memory_id": verdict.get("memory_id")})
+                if len(rows) < self.settings.reflection_min_cluster:
+                    continue
+                candidates = self.reflector.reflect(rows)
+                flow = Flow(surface=sr["surface"], container=sr["scope_id"],
+                            session_id=f"reflection:{sr['scope_id']}")
+                for cand in candidates:
+                    verdict = self.pipeline.remember(
+                        CONSOLIDATOR, flow, content=cand.content, kind=cand.kind,
+                        origin_kind="consolidated", subjects=list(cand.subjects),
+                        categories=list(cand.categories), justification=cand.justification,
+                        source_memory_ids=list(cand.source_memory_ids), _connection=conn,
+                    )
+                    proposals.append({"scope_id": sr["scope_id"], "content": cand.content,
+                                      "decision": verdict["decision"],
+                                      "memory_id": verdict.get("memory_id")})
         return proposals
 
     # ---------- status promotion (doc 03 §4) ----------
@@ -343,7 +354,7 @@ class Consolidator:
             cur = conn.cursor()
             for row in cur.execute(
                 "SELECT m.* FROM memories m WHERE m.status='staged'"
-                f" AND {_NOT_QUARANTINED} ORDER BY m.id FOR UPDATE OF m"
+                f" AND {_ELIGIBLE} ORDER BY m.id FOR UPDATE OF m"
             ).fetchall():
                 if lifecycle.promotion_due(cur, row, self.settings, now):
                     lifecycle.promote(cur, self.settings, CONSOLIDATOR, row)

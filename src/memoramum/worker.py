@@ -12,14 +12,14 @@ import psycopg
 from . import retention
 from .config import settings_from_env
 from .consolidator import Consolidator
-from .db import make_pool
+from .db import make_pool, check_organization
 from .extraction import ExtractionWorker
 from .service import MemoryService
 from .telemetry import configure_logging, worker_failure, worker_run, worker_telemetry
 
 
 def run_job(
-    url: str, name: str, run: Callable, *, interval: int = 0, telemetry=None
+    url: str, name: str, run: Callable, *, interval: int = 0, telemetry=None, org_scope_id=None
 ) -> bool:
     """A session lock covers the job's independent transactions.
 
@@ -28,6 +28,7 @@ def run_job(
     A one-shot pass ignores the schedule but still respects mutual exclusion.
     """
     with psycopg.connect(url, autocommit=True, connect_timeout=5) as guard:
+        check_organization(guard, org_scope_id)
         acquired = guard.execute(
             "SELECT pg_try_advisory_lock(hashtext('memoramum'), hashtext(%s))", (name,)
         ).fetchone()[0]
@@ -66,12 +67,12 @@ def run_worker(*, once: str | None = None) -> None:
     if not once:
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
-    pool = make_pool(settings.database_url)
+    pool = make_pool(settings.database_url, org_scope_id=settings.production_org)
     try:
         service = MemoryService(pool, settings)
         jobs = {"extraction": ExtractionWorker, "consolidator": Consolidator}
         if once:
-            if not run_job(settings.database_url, once, jobs[once](service).run):
+            if not run_job(settings.database_url, once, jobs[once](service).run, org_scope_id=settings.production_org):
                 raise SystemExit("job already running")
             return
 
@@ -98,6 +99,7 @@ def run_worker(*, once: str | None = None) -> None:
                             run,
                             interval=intervals[name],
                             telemetry=telemetry,
+                            org_scope_id=settings.production_org,
                         )
                     except Exception as error:  # noqa: BLE001 - isolate scheduled jobs
                         worker_failure(name, error)

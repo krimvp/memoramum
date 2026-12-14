@@ -292,6 +292,8 @@ class Settings:
         if any(not valid_http_host(host, wildcard_port=True) for host in self.mcp_allowed_hosts):
             raise ValueError("MEMORAMUM_MCP_ALLOWED_HOSTS requires exact hosts with optional ports")
         if self.is_production:
+            if not self.org_scope_id.strip():
+                raise ValueError("production requires a nonempty organization scope")
             for value, forbidden, name in (
                 (self.embedder, "hash", "MEMORAMUM_EMBEDDER"),
                 (self.judge, "overlap", "MEMORAMUM_JUDGE"),
@@ -323,6 +325,10 @@ class Settings:
     @property
     def has_http_credentials(self) -> bool:
         return bool(self.api_tokens or self.oidc_config_file is not None)
+
+    @property
+    def production_org(self) -> str | None:
+        return self.org_scope_id if self.is_production else None
 
     def validate_http(self, *, mcp: bool = False) -> None:
         if self.oidc_config_file is not None:
