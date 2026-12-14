@@ -1,0 +1,36 @@
+groups:
+  - name: memoramum
+    rules:
+      - alert: MemoramumCollectorUnavailable
+        expr: up{job="memoramum"} == 0 or absent(up{job="memoramum"})
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: Check the collector and the scrape network before trusting service metrics.
+      - alert: MemoramumWorkerMissing
+        expr: time() - max(memoramum_worker_poll_seconds) > 180 or absent(memoramum_worker_poll_seconds)
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: No recent worker poll. Check the worker, database and exporter.
+      - alert: MemoramumWorkerOverdue
+        expr: time() - max by (memoramum_component) (memoramum_worker_due_seconds) > 300
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.memoramum_component }} has missed its scheduled pass.'
+      - alert: MemoramumFacadeErrors
+        expr: |
+          sum by (memoramum_component) (rate(memoramum_http_requests_total{memoramum_outcome="error"}[5m]))
+          / sum by (memoramum_component) (rate(memoramum_http_requests_total[5m])) > 0.02
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: '{{ $labels.memoramum_component }} errors exceed 2% over five minutes.'
+      - alert: MemoramumContextSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{http_route="/v1/context-block",memoramum_component="rest"}[5m]))) > 0.3
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: Context p95 exceeds 300 ms. Check database waits and embedding latency.

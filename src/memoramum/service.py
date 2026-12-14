@@ -181,6 +181,9 @@ class MemoryService:
                 author = principal.effective_user
             else:
                 self._require_platform_admin(cur, principal)
+            erasure.lock_writes(cur)
+            if self.settings.is_production:
+                content = pii.screen_raw_content(self.analyzer, content)
             row = cur.execute(
                 "INSERT INTO episodes (scope_id, source_kind, external_ref, content, author, occurred_at)"
                 " VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
@@ -344,7 +347,9 @@ class MemoryService:
             ep = cur.execute(
                 "INSERT INTO episodes (scope_id, source_kind, external_ref, content, author, occurred_at)"
                 " VALUES (%s,'user_directive',%s,%s,%s,now()) RETURNING id",
-                (target_scope, json.dumps({"session": flow.session_id}), content, who),
+                (target_scope, json.dumps({"session": flow.session_id}),
+                 pii.screen_raw_content(self.analyzer, content)
+                 if self.settings.is_production else content, who),
             ).fetchone()
             episode_ids = [str(ep["id"])]
             episode_scopes = source_scopes | {target_scope}

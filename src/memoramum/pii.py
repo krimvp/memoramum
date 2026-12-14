@@ -94,12 +94,78 @@ class RegexAnalyzer:
         return sorted(found, key=lambda e: e.start)
 
 
-def make_analyzer(name: str) -> Analyzer:
+class StructuredAnalyzer(RegexAnalyzer):
+    """High-precision local screening for structured values in NL/ES text."""
+
+    _COMMON = (
+        ("credential", re.compile(
+            r"(?i)\b(?:wachtwoord|geheim|contraseña|clave(?:[ _-]de[ _-]api)?)"
+            r"\s*(?::|=|\bis\b|\bes\b)\s*(?P<v>\S+)")),
+        ("credential", re.compile(
+            r"\b(?P<v>github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}"
+            r"|sk_(?:live|test)_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+            r"\.[A-Za-z0-9_-]+)\b")),
+        ("credential", re.compile(r"(?i)\bauthorization:\s*bearer\s+(?P<v>\S+)")),
+    )
+    _LOCALES = {
+        "nl": (
+            ("gov_id", re.compile(
+                r"(?i)\b(?:bsn|burgerservicenummer)\b\s*[:=]?\s*"
+                r"(?P<v>\d{3}[ .-]?\d{3}[ .-]?\d{3}|\d{8})\b")),
+            ("phone", re.compile(r"(?<![\w+])(?P<v>0(?:6[ -]?\d{8}|[1-8]\d[ -]?\d{7}))(?!\w)")),
+        ),
+        "es": (
+            ("gov_id", re.compile(
+                r"(?i)\b(?:dni|nie|nif)\b\s*[:=]?\s*"
+                r"(?P<v>(?:[xyz][ .-]?\d{7}|\d{8})[ -]?[a-z])\b")),
+            ("phone", re.compile(r"(?<![\w+])(?P<v>[6789]\d{2}[ -]\d{3}[ -]\d{3})(?!\w)")),
+        ),
+    }
+    _SPANISH_ID = re.compile(r"(?i)\b(?P<v>(?:[xyz]\d{7}|\d{8})[ -]?[a-z])\b")
+
+    def __init__(self, locales: tuple[str, ...] = ("nl", "es")):
+        unknown = set(locales) - self._LOCALES.keys()
+        if unknown:
+            raise ValueError(f"unsupported structured PII locale(s): {', '.join(sorted(unknown))}")
+        self.locales = tuple(sorted(set(locales)))
+        self.version = "structured-1/" + ("+".join(self.locales) or "common")
+        patterns = self._COMMON + tuple(
+            pattern for locale in self.locales for pattern in self._LOCALES[locale]
+        ) + super()._PATTERNS
+        # Credential and identifier matches should take precedence over contact spans.
+        self._PATTERNS = tuple(sorted(
+            patterns, key=lambda pattern: ("credential", "gov_id", "email", "phone", "person").index(
+                pattern[0]
+            )
+        ))
+
+    def analyze(self, text: str) -> list[Entity]:
+        if "es" not in self.locales:
+            return super().analyze(text)
+        ids = []
+        for match in self._SPANISH_ID.finditer(text):
+            value = match["v"].upper().replace("-", "").replace(" ", "")
+            number = value[:-1].translate(str.maketrans("XYZ", "012"))
+            if "TRWAGMYFPDXBNJZSQVHLCKE"[int(number) % 23] == value[-1]:
+                ids.append(Entity("gov_id", match["v"], *match.span("v")))
+        entities = super().analyze(text)
+        ids.extend(e for e in entities if not any(d.start < e.end and e.start < d.end for d in ids))
+        return sorted(ids, key=lambda entity: entity.start)
+
+
+def make_analyzer(name: str, locales: tuple[str, ...] = ("nl", "es")) -> Analyzer:
     if name == "none":
         return NoneAnalyzer()
     if name == "regex":
         return RegexAnalyzer()
-    raise ValueError(f"unknown PII analyzer {name!r} (expected 'none' or 'regex')")
+    if name == "structured":
+        return StructuredAnalyzer(locales)
+    raise ValueError(f"unknown PII analyzer {name!r} (expected 'none', 'regex' or 'structured')")
+
+
+def screen_raw_content(analyzer: Analyzer, content: str | None) -> str | None:
+    """Omit raw excerpts containing a recognized identity, contact, or secret."""
+    return None if content is not None and analyzer.analyze(content) else content
 
 
 @dataclass

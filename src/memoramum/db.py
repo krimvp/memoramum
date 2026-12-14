@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import importlib.resources
+import os
 import sys
 from functools import cache
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 
 def _configure(conn: psycopg.Connection) -> None:
@@ -19,12 +21,21 @@ def _configure(conn: psycopg.Connection) -> None:
 
 
 def make_pool(database_url: str) -> ConnectionPool:
+    max_size = int(os.getenv("MEMORAMUM_DB_POOL_SIZE", "10"))
+    if not 2 <= max_size <= 200:
+        raise ValueError("MEMORAMUM_DB_POOL_SIZE must be in [2, 200]")
+    options = conninfo_to_dict(database_url)
     return ConnectionPool(
         database_url,
         min_size=1,
-        max_size=10,
+        max_size=max_size,
         timeout=5,
-        kwargs={"row_factory": dict_row},
+        max_waiting=max_size * 4,
+        check=ConnectionPool.check_connection,
+        kwargs={
+            "row_factory": dict_row,
+            "connect_timeout": options.get("connect_timeout", 5),
+        },
         configure=_configure,
         open=True,
     )
@@ -61,13 +72,14 @@ def schema_ready(pool: ConnectionPool) -> bool:
                    AND has_table_privilege('worker_schedule', 'SELECT')
                    AND has_table_privilege('memory_source_scopes', 'SELECT')
                    AND has_table_privilege('extraction_receipts', 'SELECT')
+                   AND has_table_privilege('privacy_retention_receipts', 'INSERT')
                    AND (SELECT count(*) FROM schema_migrations WHERE name = ANY(%s)) = %s
                    AS ready
                 """,
                 ([f.name for f in migration_files()], len(migration_files())),
             ).fetchone()
             return bool(row and row["ready"])
-    except (psycopg.Error, PoolTimeout, PoolClosed):
+    except (psycopg.Error, PoolTimeout, PoolClosed, TooManyRequests):
         return False
 
 

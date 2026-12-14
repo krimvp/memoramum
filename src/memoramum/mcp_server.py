@@ -22,11 +22,11 @@ name raw scope ids — they describe nothing; the launcher already did
     memoramum-mcp
 
 **streamable HTTP** — the central deployment's endpoint: harnesses
-connect remotely instead of spawning anything. The bearer token — the
-same principal-bound MEMORAMUM_API_TOKENS as the REST facade
-(ADR-0014) — names the actor. The connecting harness supplies `on_behalf_of`
-and the flow in per-request `X-Memoramum-*` headers. Production requires
-an explicit grant for each delegation (ADR-0020). Any replica serves any call.
+connect remotely instead of spawning anything. REST and MCP share
+the bearer credential verifier (ADR-0020, ADR-0025). The harness
+supplies flow context in per-request `X-Memoramum-*` headers. In OIDC
+mode, the issuer signs any delegation and binds it to the request session.
+Any replica can serve a call.
 
     MEMORAMUM_MCP_TRANSPORT=http MEMORAMUM_MCP_HOST=0.0.0.0 \\
     MEMORAMUM_API_TOKENS=agent:sage=S3CRET \\
@@ -45,7 +45,8 @@ import psycopg
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolTimeout, TooManyRequests
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
@@ -58,6 +59,7 @@ from .http_auth import (
     request_identity,
     single_header,
 )
+from .model_provider import ModelProviderError
 from .policy import PolicyUnavailable
 from .principals import Flow, Principal, PrincipalError
 from .runtime import ServiceRuntime
@@ -112,7 +114,7 @@ def _degrades(fn):
             # FastMCP otherwise executes synchronous tools on the event loop.
             # to_thread propagates the per-request principal and flow context.
             return await asyncio.to_thread(fn, *args, **kwargs)
-        except (psycopg.OperationalError, PoolTimeout, PolicyUnavailable):
+        except (psycopg.OperationalError, PoolTimeout, TooManyRequests, PolicyUnavailable, ModelProviderError):
             return {"unavailable": True, "reason": "memory service unavailable (doc 07 §5)",
                     "say": "I can't check my memory right now."}
 
@@ -273,7 +275,7 @@ def build_remote_server(service: MemoryService, settings: Settings) -> FastMCP:
             enable_dns_rebinding_protection=True,
             allowed_hosts=list(settings.mcp_allowed_hosts),
         )
-    elif settings.api_tokens:
+    elif settings.has_http_credentials:
         # Preserve the development behavior for authenticated local harnesses.
         security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     else:
@@ -329,7 +331,7 @@ class _BearerAuthMiddleware:
             return await self.app(scope, receive, send)
         headers = Headers(scope=scope)
         try:
-            actor = authenticate(headers, self.settings)
+            actor = await run_in_threadpool(authenticate, headers, self.settings, mcp=True)
             scope = {**scope, ACTOR_SCOPE_KEY: actor}
             if self.settings.is_production:
                 # The SDK enforces the allowlist. Reject ambiguous Host and
@@ -343,6 +345,7 @@ class _BearerAuthMiddleware:
                     return await JSONResponse({"detail": "invalid host"}, 421)(scope, receive, send)
                 if single_header(headers, "origin") is not None:
                     return await JSONResponse({"detail": "origin is not allowed"}, 403)(scope, receive, send)
+            if self.settings.is_production or self.settings.oidc_config_file is not None:
                 scope["memoramum.principal"] = request_identity(headers, self.settings, actor)
         except LookupError as exc:
             response = JSONResponse({"detail": str(exc)}, 401, headers={"WWW-Authenticate": "Bearer"})
@@ -376,9 +379,9 @@ def main() -> None:
 
         host = os.environ.get("MEMORAMUM_MCP_HOST", "127.0.0.1")
         port = int(os.environ.get("MEMORAMUM_MCP_PORT", "8386"))
-        if not settings.api_tokens and host not in ("127.0.0.1", "::1", "localhost"):
+        if not settings.has_http_credentials and host not in ("127.0.0.1", "::1", "localhost"):
             raise SystemExit(
-                "refusing to bind beyond loopback without MEMORAMUM_API_TOKENS — "
+                "refusing to bind beyond loopback without HTTP credentials — "
                 "the dev-mode shim trusts asserted principals (ADR-0014, ADR-0015)"
             )
         uvicorn.run(create_mcp_app(settings=settings), host=host, port=port,

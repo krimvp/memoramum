@@ -131,3 +131,24 @@ def test_a_token_is_never_reissued_after_an_erasure(svc):
     after_first = token_for("tok-delta")
     assert after_first not in issued
     assert token_for("tok-charlie") == after_last
+
+
+def test_structured_analyzer_nl_es_scope_and_false_positives():
+    analyzer = pii.make_analyzer("structured")
+    samples = {
+        "Het BSN is niet nodig; BSN: 123.456.782": ("gov_id", "123.456.782"),
+        "DNI: 12345678-Z": ("gov_id", "12345678-Z"),
+        "NIE X1234567L": ("gov_id", "X1234567L"),
+        "Referencia personal 12345678Z": ("gov_id", "12345678Z"),
+        "Bel 020-5550100": ("phone", "020-5550100"),
+        "Llama al 612 345 678": ("phone", "612 345 678"),
+        "Wachtwoord: voorbeeld": ("credential", "voorbeeld"),
+        "contraseña = ejemplo": ("credential", "ejemplo"),
+    }
+    for source, expected in samples.items():
+        assert [(entity.kind, entity.value) for entity in analyzer.analyze(source)] == [expected]
+        assert pii.screen_raw_content(analyzer, source) is None
+    ordinary = "Versie 12345678Q voor deploy ticket 123456782"
+    assert analyzer.analyze(ordinary) == []
+    assert pii.screen_raw_content(analyzer, ordinary) == ordinary
+    assert pii.make_analyzer("structured", ("nl",)).analyze("DNI: 12345678-Z") == []

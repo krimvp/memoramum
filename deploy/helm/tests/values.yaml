@@ -1,0 +1,22 @@
+image:
+  repository: registry.example.com/memoramum
+  digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+orgScope: org:chart-test
+database:
+  runtimeSecret: {name: runtime-db}
+  migrationSecret: {name: schema-db}
+  caSecret: {name: postgres-ca}
+attestationSecret: {name: attestations}
+api:
+  tokensSecret: {name: rest-tokens}
+mcp:
+  oidcSecret: {name: mcp-oidc}
+  allowedHosts: mcp.example.com
+worker:
+  extraSecretFiles:
+    - {name: model-provider, key: api-key, path: extraction-key}
+  extraEnv:
+    - name: MEMORAMUM_EXTRACTION_API_KEY_FILE
+      value: /run/memoramum/extraction-key
+telemetry:
+  endpoint: https://otel.example.com

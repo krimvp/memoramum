@@ -18,6 +18,7 @@ x-settings: &settings
 
 x-runtime-settings: &runtime-settings
   <<: *settings
+  OTEL_METRIC_EXPORT_INTERVAL: "5000"
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
 
 x-running: &running
@@ -132,12 +133,42 @@ services:
     secrets: *runtime-secrets
 
   otel-collector:
-    image: otel/opentelemetry-collector:0.146.0
+    image: otel/opentelemetry-collector-contrib:0.146.0
     profiles: [telemetry]
-    command: ["--config=/etc/otelcol/config.yaml"]
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
     volumes:
-      - ./deploy/otel-collector.yml:/etc/otelcol/config.yaml:ro
+      - ./deploy/otel-collector.yml:/etc/otelcol-contrib/config.yaml:ro
     restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.10.0
+    profiles: [telemetry]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=24h"]
+    restart: unless-stopped
+    depends_on: [otel-collector]
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/memoramum-alerts.yml:ro
+    ports:
+      - "127.0.0.1:${MEMORAMUM_PROMETHEUS_PORT:-9090}:9090"
+
+  grafana:
+    image: grafana/grafana:12.4.0
+    profiles: [telemetry]
+    restart: unless-stopped
+    depends_on: [prometheus]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/memoramum/dashboards/overview.json
+    volumes:
+      - ./deploy/monitoring/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/monitoring/dashboards:/etc/memoramum/dashboards:ro
+    ports:
+      - "127.0.0.1:${MEMORAMUM_GRAFANA_PORT:-3000}:3000"
 
 secrets:
   postgres-password:

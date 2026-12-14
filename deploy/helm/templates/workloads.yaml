@@ -1,0 +1,157 @@
+{{- $root := . -}}
+{{- $volumes := dict "databaseSecret" .Values.database.runtimeSecret "values" .Values "attestation" true -}}
+{{- $_ := required "attestationSecret.name is required" .Values.attestationSecret.name -}}
+{{- range $name, $port := dict "api" 8385 "mcp" 8386 "worker" 0 }}
+{{- $config := index $root.Values $name }}
+{{- if and $port $config.oidcSecret.name $config.tokensSecret.name }}
+{{- fail (printf "%s must configure only one of tokensSecret and oidcSecret" $name) }}
+{{- end }}
+{{- if and $port (gt (int $config.replicas) 0) (not (or $config.oidcSecret.name $config.tokensSecret.name)) }}
+{{- fail (printf "%s requires tokensSecret or oidcSecret when replicas are enabled" $name) }}
+{{- end }}
+{{- if and (eq $name "mcp") (gt (int $config.replicas) 0) }}
+{{- $_ := required "mcp.allowedHosts is required when the MCP facade is enabled" $config.allowedHosts }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $root.Release.Name }}-{{ $name }}
+  labels:
+    {{- include "memoramum.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  replicas: {{ $config.replicas }}
+  selector:
+    matchLabels:
+      {{- include "memoramum.labels" $root | nindent 6 }}
+      app.kubernetes.io/component: {{ $name }}
+  template:
+    metadata:
+      labels:
+        {{- include "memoramum.labels" $root | nindent 8 }}
+        app.kubernetes.io/component: {{ $name }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if eq $name "worker" }}
+      terminationGracePeriodSeconds: {{ $config.terminationGracePeriodSeconds }}
+      {{- end }}
+      securityContext:
+        {{- include "memoramum.podSecurityContext" $root | nindent 8 }}
+      containers:
+        - name: {{ $name }}
+          image: {{ include "memoramum.image" $root | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          command: ["memoramum-{{ $name }}"]
+          securityContext:
+            {{- include "memoramum.containerSecurityContext" $root | nindent 12 }}
+          resources:
+            {{- toYaml $config.resources | nindent 12 }}
+          env:
+            {{- include "memoramum.baseEnv" $root | nindent 12 }}
+            - name: MEMORAMUM_ATTESTATION_KEY_FILE
+              value: /run/memoramum/attestation-key
+            - name: OTEL_SERVICE_NAME
+              value: memoramum-{{ $name }}
+            {{- if $root.Values.telemetry.endpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $root.Values.telemetry.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: {{ $root.Values.telemetry.protocol | quote }}
+            {{- end }}
+            {{- if $port }}
+            {{- if $config.tokensSecret.name }}
+            - name: MEMORAMUM_API_TOKENS_FILE
+              value: /run/memoramum/api-tokens
+            {{- else if $config.oidcSecret.name }}
+            - name: MEMORAMUM_OIDC_CONFIG_FILE
+              value: /run/memoramum/oidc.json
+            {{- end }}
+            - name: MEMORAMUM_{{ upper $name }}_HOST
+              value: 0.0.0.0
+            - name: MEMORAMUM_{{ upper $name }}_PORT
+              value: {{ $port | quote }}
+            {{- else }}
+            - name: MEMORAMUM_EXTRACT_INTERVAL_SECONDS
+              value: {{ $config.extractIntervalSeconds | quote }}
+            - name: MEMORAMUM_CONSOLIDATE_INTERVAL_SECONDS
+              value: {{ $config.consolidateIntervalSeconds | quote }}
+            {{- end }}
+            {{- if eq $name "mcp" }}
+            - name: MEMORAMUM_MCP_TRANSPORT
+              value: http
+            - name: MEMORAMUM_MCP_ALLOWED_HOSTS
+              value: {{ $config.allowedHosts | quote }}
+            {{- end }}
+            {{- with concat $root.Values.extraEnv $config.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with concat $root.Values.extraEnvFrom $config.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $port }}
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+          startupProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          {{- else }}
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  from memoramum.config import settings_from_env
+                  from memoramum.db import make_pool, schema_ready
+
+                  from psycopg_pool import PoolTimeout
+
+                  with make_pool(settings_from_env().database_url) as pool:
+                      try:
+                          pool.wait(timeout=3)
+                      except PoolTimeout:
+                          raise SystemExit(1) from None
+                      if not schema_ready(pool):
+                          raise SystemExit(1)
+            periodSeconds: 60
+            timeoutSeconds: 5
+          {{- end }}
+          volumeMounts:
+            {{- include "memoramum.mounts" $root | nindent 12 }}
+      volumes:
+        {{- include "memoramum.volumes" (merge (dict "tokenSecret" $config.tokensSecret "oidcSecret" $config.oidcSecret "extraSecretFiles" (concat $root.Values.extraSecretFiles $config.extraSecretFiles)) $volumes) | nindent 8 }}
+{{- if $port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $root.Release.Name }}-{{ $name }}
+  labels:
+    {{- include "memoramum.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "memoramum.labels" $root | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+  ports:
+    - name: http
+      port: {{ $port }}
+      targetPort: http
+{{- end }}
+{{- end }}

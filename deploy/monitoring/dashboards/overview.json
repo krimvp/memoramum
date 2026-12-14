@@ -1,0 +1,182 @@
+{
+  "uid": "memoramum",
+  "title": "Memoramum operations",
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Requests per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "memoramum-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (memoramum_component) (rate(memoramum_http_requests_total[5m]))",
+          "legendFormat": "{{memoramum_component}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Server errors per second",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "memoramum-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (memoramum_component) (rate(memoramum_http_requests_total{memoramum_outcome=\"error\"}[5m]))",
+          "legendFormat": "{{memoramum_component}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP duration · p95",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "memoramum-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,memoramum_component) (rate(http_server_request_duration_seconds_bucket{memoramum_component=~\"rest|mcp\"}[5m])))",
+          "legendFormat": "{{memoramum_component}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Time until next scheduled pass",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "memoramum-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (memoramum_component) (memoramum_worker_due_seconds) - time()",
+          "legendFormat": "{{memoramum_component}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Completed passes in one hour",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "memoramum-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (memoramum_component,memoramum_outcome) (increase(memoramum_worker_runs_total[1h]))",
+          "legendFormat": "{{memoramum_component}} {{memoramum_outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Worker poll age",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "memoramum-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - max(memoramum_worker_poll_seconds)",
+          "legendFormat": "Worker"
+        }
+      ]
+    }
+  ]
+}

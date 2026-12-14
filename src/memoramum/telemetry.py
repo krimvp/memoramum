@@ -142,6 +142,7 @@ class _Telemetry:
         self.trace_provider = self.meter_provider = None
         self.tracer = self.propagator = None
         self.http_count = self.http_duration = self.run_count = self.run_duration = None
+        self.worker_deadline = self.worker_poll = None
 
     @classmethod
     def start(cls, component: str):
@@ -206,12 +207,48 @@ class _Telemetry:
             if component in {"rest", "mcp"}:
                 self.http_count = meter.create_counter("memoramum.http.requests")
                 self.http_duration = meter.create_histogram(
-                    "http.server.request.duration", unit="s"
+                    "http.server.request.duration",
+                    unit="s",
+                    explicit_bucket_boundaries_advisory=(
+                        0.005,
+                        0.01,
+                        0.025,
+                        0.05,
+                        0.075,
+                        0.1,
+                        0.2,
+                        0.3,
+                        0.5,
+                        1,
+                        2,
+                        5,
+                        10,
+                        30,
+                        60,
+                    ),
                 )
             else:
                 self.run_count = meter.create_counter("memoramum.worker.runs")
                 self.run_duration = meter.create_histogram(
                     "memoramum.worker.run.duration", unit="s"
+                )
+
+                if component == "worker":
+                    self.worker_deadline = meter.create_gauge(
+                        "memoramum.worker.due", unit="s"
+                    )
+                    self.worker_poll = meter.create_gauge(
+                        "memoramum.worker.poll", unit="s"
+                    )
+
+    def record_schedule(self, last_success, intervals):
+        if self.worker_poll is not None:
+            self.worker_poll.set(time.time())
+            for job, interval in intervals.items():
+                success = last_success.get(job)
+                self.worker_deadline.set(
+                    success.timestamp() + interval if success else 0,
+                    {"memoramum.component": job},
                 )
 
     def close(self, component: str) -> None:
@@ -383,8 +420,18 @@ class HTTPTelemetryMiddleware:
 
 
 @contextmanager
-def worker_run(component: str):
-    telemetry = _Telemetry.start(component)
+def worker_telemetry():
+    """Keep cumulative counters and one exporter alive across scheduled passes."""
+    telemetry = _Telemetry.start("worker")
+    try:
+        yield telemetry
+    finally:
+        telemetry.close("worker")
+
+
+@contextmanager
+def worker_run(component: str, *, shared=None):
+    telemetry = shared or _Telemetry.start(component)
     name = f"{component}.run"
     run_id = uuid4().hex
     start = time.perf_counter()
@@ -418,4 +465,5 @@ def worker_run(component: str):
                     **correlation,
                 )
     finally:
-        telemetry.close(component)
+        if shared is None:
+            telemetry.close(component)

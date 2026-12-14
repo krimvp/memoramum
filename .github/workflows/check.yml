@@ -32,14 +32,41 @@ jobs:
           docker compose config --quiet
       - name: Build, probe and test against PostgreSQL
         run: make check
+      - name: Check dashboard queries, worker telemetry and Prometheus rules
+        run: python deploy/monitoring/check.py
+      - name: Exercise mixed read/write and retrieval checks
+        run: make benchmark
+      - name: Lint and render Helm releases
+        run: make helm-check
       - name: Check documentation links
         run: |
-          for f in README.md AGENTS.md docs/*.md docs/adr/*.md deploy/*.md; do
+          for f in README.md AGENTS.md docs/*.md docs/adr/*.md deploy/*.md deploy/*/*.md; do
             CLAUDE_HOOK_CHECK_FILE="$f" .claude/hooks/check-markdown-links.py
           done
+      - name: Scan release dependencies and OS packages
+        run: make scan
       - name: Show container state on failure
         if: failure()
         run: docker compose ps -a
       - name: Shut down the runner stack
         if: always()
         run: make down
+
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Rehearse standby promotion and restore with erasure replay
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16-pgvector
+          make venv
+          PATH="/usr/lib/postgresql/16/bin:$PATH" make drill

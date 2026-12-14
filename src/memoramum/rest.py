@@ -1,7 +1,7 @@
 """REST facade (doc 04 §5): platform code, review UIs, admin, audit.
 
-Bearer tokens bind requests to principals (ADR-0014). Production checks
-delegation against the deployment's allowlist (ADR-0020).
+Bearer credentials bind requests to principals. Hosted HTTP supports
+static credentials (ADR-0020) or issuer-signed access tokens (ADR-0025).
 """
 
 from __future__ import annotations
@@ -16,12 +16,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPBearer
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolTimeout, TooManyRequests
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings, settings_from_env
 from .db import make_pool
 from .http_auth import ACTOR_SCOPE_KEY, IdentityDenied, authenticate, request_identity
+from .model_provider import ModelProviderError
 from .policy import PolicyUnavailable
 from .principals import Flow, Principal, PrincipalError
 from .runtime import ServiceRuntime
@@ -183,7 +185,9 @@ def create_app(service: MemoryService | None = None, settings: Settings | None =
 
             async def handle(request: Request):
                 try:
-                    request.scope[ACTOR_SCOPE_KEY] = authenticate(request.headers, settings)
+                    request.scope[ACTOR_SCOPE_KEY] = await run_in_threadpool(
+                        authenticate, request.headers, settings
+                    )
                 except LookupError as exc:
                     raise HTTPException(401, str(exc), headers={"WWW-Authenticate": "Bearer"}) from None
                 return await downstream(_bounded_request(request))
@@ -193,10 +197,11 @@ def create_app(service: MemoryService | None = None, settings: Settings | None =
     # Verify credentials before reading request bodies. The dependency
     # describes the bearer credential in the development OpenAPI schema.
     api = APIRouter(route_class=AuthenticatedRoute,
-                    dependencies=[Depends(HTTPBearer(auto_error=False))] if settings.api_tokens else [])
+                    dependencies=[Depends(HTTPBearer(auto_error=False))] if settings.has_http_credentials else [])
 
     def request_principal(
         request: Request, body_principal: PrincipalBody | None = None,
+        body_flow: FlowBody | None = None,
     ) -> Principal:
         try:
             return request_identity(
@@ -205,6 +210,8 @@ def create_app(service: MemoryService | None = None, settings: Settings | None =
                 body_user=body_principal.on_behalf_of if body_principal is not None else None,
                 body_user_supplied=(body_principal is not None
                                     and "on_behalf_of" in body_principal.model_fields_set),
+                body_session=body_flow.session_id if body_flow is not None else None,
+                has_body_flow=body_flow is not None,
             )
         except IdentityDenied as exc:
             raise HTTPException(403, str(exc)) from None
@@ -253,8 +260,10 @@ def create_app(service: MemoryService | None = None, settings: Settings | None =
     # Doc 07 §5: fail closed, and say so. A dead policy engine refuses
     # writes (queue and retry); a dead store degrades surfaces to
     # memoryless operation — the context block is optional enrichment.
+    @app.exception_handler(ModelProviderError)
     @app.exception_handler(PolicyUnavailable)
     @app.exception_handler(PoolTimeout)
+    @app.exception_handler(TooManyRequests)
     @app.exception_handler(psycopg.OperationalError)
     async def _unavailable(request: Request, exc: Exception):
         return JSONResponse(
@@ -268,7 +277,7 @@ def create_app(service: MemoryService | None = None, settings: Settings | None =
 
     @api.post("/v1/context-block")
     def context_block(body: ContextBlockRequest, request: Request):
-        principal = request_principal(request, body.principal)
+        principal = request_principal(request, body.principal, body.flow)
         return svc.context_block(
             principal, body.flow.to_flow(), focus=body.focus, token_budget=body.token_budget
         )
@@ -457,9 +466,9 @@ def main() -> None:
     settings = settings_from_env()
     host = os.environ.get("MEMORAMUM_API_HOST", "127.0.0.1")
     port = int(os.environ.get("MEMORAMUM_API_PORT", "8385"))
-    if not settings.api_tokens and host not in ("127.0.0.1", "::1", "localhost"):
+    if not settings.has_http_credentials and host not in ("127.0.0.1", "::1", "localhost"):
         raise SystemExit(
-            "refusing to bind beyond loopback without MEMORAMUM_API_TOKENS — "
+            "refusing to bind beyond loopback without HTTP credentials — "
             "the dev-mode shim trusts asserted principals (ADR-0014)"
         )
     uvicorn.run(create_app(settings=settings), host=host, port=port,

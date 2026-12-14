@@ -11,6 +11,7 @@ from pathlib import Path
 from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 
+from .identity import IdentityConfig
 from .principals import PrincipalError, validate_http_principal
 
 
@@ -137,8 +138,8 @@ class Settings:
     org_scope_id: str = field(
         default_factory=lambda: os.environ.get("MEMORAMUM_ORG_SCOPE", "org:acme")
     )
-    # Embedding provider: 'none' (lexical-only retrieval) or 'hash'
-    # (deterministic local embedder — dev/test stand-in for a real model).
+    # Embedding provider: 'openai' (model-backed), 'none' (lexical-only),
+    # or 'hash' (deterministic development/test stand-in).
     embedder: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_EMBEDDER", "none"))
     # Contradiction judge (doc 03 §3): 'exact' (duplicates only — write-time
     # contradiction detection off without a model), 'overlap'
@@ -146,15 +147,14 @@ class Settings:
     # ADR-0019 — needs TYPESAFE_API_KEY, checked at startup). All behind
     # the same interface (lifecycle.Judge).
     judge: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_JUDGE", "exact"))
-    # PII analyzer (doc 06 §4): 'regex' (deterministic pattern stand-in for
-    # a Presidio-class model — same seam) or 'none' (scanning off).
-    pii_analyzer: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_PII", "regex"))
-    # Background extraction (doc 07 §1): 'marker' is the development
-    # default, while production defaults to 'none' (extraction off).
+    # PII analyzer (doc 06 §4): 'structured' in production, 'regex' in
+    # development. 'none' disables scanning in development.
+    pii_analyzer: str | None = field(default_factory=lambda: os.environ.get("MEMORAMUM_PII"))
+    # Background extraction (doc 07 §1): 'openai' enables model extraction.
+    # 'marker' is the development default and 'none' the production default.
     extractor: str | None = field(default_factory=lambda: os.environ.get("MEMORAMUM_EXTRACTOR"))
-    # Reflection/summarization (doc 07 §2): 'none' (off — reflection is
-    # LLM-shaped work, like the judge) or 'theme' (deterministic dev
-    # stand-in clustering episodic memories by categories + subjects).
+    # Reflection (doc 07 §2): 'openai' enables model summarization, 'none'
+    # disables it, and 'theme' clusters episodes in development.
     reflector: str = field(default_factory=lambda: os.environ.get("MEMORAMUM_REFLECTOR", "none"))
 
     # Extraction debounce (doc 07 §1): accumulate, run at conversation-lull,
@@ -184,6 +184,10 @@ class Settings:
     api_tokens: tuple[tuple[str, str], ...] = field(
         default_factory=lambda: parse_api_tokens(_secret("MEMORAMUM_API_TOKENS", allow_empty=True)),
         repr=False,
+    )
+
+    oidc_config_file: str | None = field(
+        default_factory=lambda: os.environ.get("MEMORAMUM_OIDC_CONFIG_FILE")
     )
 
     # Remote MCP Host allowlist (ADR-0020), required in production.
@@ -279,6 +283,8 @@ class Settings:
     def __post_init__(self) -> None:
         if self.environment not in ("development", "production"):
             raise ValueError("MEMORAMUM_ENV must be 'development' or 'production'")
+        if self.pii_analyzer is None:
+            object.__setattr__(self, "pii_analyzer", "structured" if self.is_production else "regex")
         if self.extractor is None:
             object.__setattr__(self, "extractor", "none" if self.is_production else "marker")
         _validate_api_tokens(self.api_tokens)
@@ -314,10 +320,18 @@ class Settings:
     def is_production(self) -> bool:
         return self.environment == "production"
 
+    @property
+    def has_http_credentials(self) -> bool:
+        return bool(self.api_tokens or self.oidc_config_file is not None)
+
     def validate_http(self, *, mcp: bool = False) -> None:
+        if self.oidc_config_file is not None:
+            if self.api_tokens:
+                raise ValueError("configure either MEMORAMUM_OIDC_CONFIG_FILE or MEMORAMUM_API_TOKENS")
+            IdentityConfig.load(self.oidc_config_file)
         if self.is_production:
-            if not self.api_tokens:
-                raise ValueError("production HTTP requires MEMORAMUM_API_TOKENS")
+            if not self.has_http_credentials:
+                raise ValueError("production HTTP requires MEMORAMUM_API_TOKENS or MEMORAMUM_OIDC_CONFIG_FILE")
             if mcp and any(not actor.startswith("agent:") for actor, _ in self.api_tokens):
                 raise ValueError("production HTTP MCP accepts only agent principals")
             if mcp and not self.mcp_allowed_hosts:

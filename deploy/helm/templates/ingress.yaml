@@ -1,0 +1,43 @@
+{{- if .Values.ingress.enabled }}
+{{- $apiHost := required "ingress.apiHost is required" .Values.ingress.apiHost }}
+{{- $mcpHost := required "ingress.mcpHost is required" .Values.ingress.mcpHost }}
+{{- if eq $apiHost $mcpHost }}
+{{- fail "ingress.apiHost and ingress.mcpHost must differ" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "memoramum.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  tls:
+    - hosts: [{{ $apiHost | quote }}, {{ $mcpHost | quote }}]
+      secretName: {{ required "ingress.tlsSecret is required" .Values.ingress.tlsSecret | quote }}
+  rules:
+    - host: {{ $apiHost | quote }}
+      http:
+        paths:
+          - path: /v1
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ .Release.Name }}-api
+                port: {name: http}
+    - host: {{ $mcpHost | quote }}
+      http:
+        paths:
+          - path: /mcp
+            pathType: Exact
+            backend:
+              service:
+                name: {{ .Release.Name }}-mcp
+                port: {name: http}
+{{- end }}

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: memoramum
+description: Memoramum REST, MCP and scheduled workers backed by external PostgreSQL
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"

@@ -1,13 +1,10 @@
 """Pluggable embedding providers.
 
 Retrieval is hybrid (doc 04 §3) with the lexical leg always on; the vector
-leg activates when an embedder is configured. P1 ships no external model
-dependency: 'none' disables the vector leg, 'hash' is a deterministic
-local bag-of-words embedder good enough for dev and tests. A real model
-provider slots in behind the same one-method interface.
-
-Embeddings are computed AFTER redaction once the PII pipeline exists
-(doc 06 §4); in P1 the content is embedded as written.
+leg activates when an embedder is configured. The hash provider is a
+deterministic local bag-of-words embedder for development and tests. The
+OpenAI-compatible provider is opt-in and shares the same one-method interface.
+The write pipeline computes embeddings after its PII actions (doc 06 §4).
 """
 
 from __future__ import annotations
@@ -16,6 +13,8 @@ import hashlib
 import math
 import re
 from typing import Protocol
+
+from .model_provider import ModelProviderError, OpenAIEndpoint
 
 DIM = 1536  # matches vector(1536) in the doc 02 DDL
 
@@ -48,9 +47,36 @@ class HashEmbedder:
         return [v / norm for v in vec]
 
 
+class OpenAIEmbedder:
+    def __init__(self, endpoint: OpenAIEndpoint):
+        self.endpoint = endpoint
+
+    def embed(self, text: str) -> list[float] | None:
+        if not text.strip():
+            return None
+        result = self.endpoint.post("/embeddings", input=text, encoding_format="float")
+        data = result.get("data")
+        if (not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict)
+                or type(data[0].get("index")) is not int or data[0]["index"] != 0):
+            raise ModelProviderError("invalid embedding response")
+        values = data[0].get("embedding")
+        if (not isinstance(values, list) or len(values) != DIM
+                or any(type(v) not in (int, float) or not -1e20 <= v <= 1e20 for v in values)):
+            raise ModelProviderError("invalid embedding vector")
+        vector = [float(v) for v in values]
+        # pgvector stores float32. Reject vectors whose norm underflows at that precision.
+        if max(map(abs, vector)) < 1e-18:
+            raise ModelProviderError("invalid embedding vector norm")
+        # Normalize before converting to float32 to keep cosine arithmetic bounded.
+        norm = math.hypot(*vector)
+        return [v / norm for v in vector]
+
+
 def make_embedder(name: str) -> Embedder:
     if name == "none":
         return NoneEmbedder()
     if name == "hash":
         return HashEmbedder()
-    raise ValueError(f"unknown embedder {name!r} (expected 'none' or 'hash')")
+    if name == "openai":
+        return OpenAIEmbedder(OpenAIEndpoint.from_env("EMBEDDING"))
+    raise ValueError(f"unknown embedder {name!r} (expected 'none', 'hash', or 'openai')")

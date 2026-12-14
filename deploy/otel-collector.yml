@@ -8,6 +8,9 @@ processors:
   batch:
 
 exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    metric_expiration: 3m
   debug:
     verbosity: basic
 
@@ -20,4 +23,4 @@ service:
     metrics:
       receivers: [otlp]
       processors: [batch]
-      exporters: [debug]
+      exporters: [prometheus]

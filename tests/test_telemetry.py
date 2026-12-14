@@ -11,7 +11,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from memoramum.telemetry import HTTPTelemetryMiddleware, _JsonFormatter, worker_run
+from memoramum.telemetry import (
+    HTTPTelemetryMiddleware,
+    _JsonFormatter,
+    worker_run,
+    worker_telemetry,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -132,8 +137,10 @@ def test_otlp_exports_spans_and_metrics_on_shutdown(monkeypatch, caplog):
                     },
                 )
                 assert response.status_code == 500
-            with worker_run("extraction"):
-                pass
+            with worker_telemetry() as telemetry:
+                with worker_run("extraction", shared=telemetry):
+                    pass
+                telemetry.record_schedule({}, {"extraction": 60})
         finally:
             collector.shutdown()
             thread.join()
@@ -173,6 +180,8 @@ def test_otlp_exports_spans_and_metrics_on_shutdown(monkeypatch, caplog):
         "http.server.request.duration",
         "memoramum.worker.runs",
         "memoramum.worker.run.duration",
+        "memoramum.worker.poll",
+        "memoramum.worker.due",
     }
     logged = [r.telemetry for r in caplog.records if r.name == "memoramum.telemetry"]
     assert logged[0]["trace_id"] == server.trace_id.hex()

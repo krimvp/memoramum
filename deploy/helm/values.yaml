@@ -1,0 +1,96 @@
+image:
+  repository: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+orgScope: ""
+database:
+  runtimeSecret:
+    name: ""
+    key: database-url
+  migrationSecret:
+    name: ""
+    key: database-url
+  # The login role whose credential is in runtimeSecret.
+  runtimeRole: memoramum_app
+  # Optional managed PostgreSQL CA Secret. The DSNs should select sslmode=verify-full.
+  caSecret:
+    name: ""
+    key: ca.crt
+attestationSecret:
+  name: ""
+  key: attestation-key
+
+# Kubernetes EnvVar/EnvFrom lists. Use secretKeyRef for credentials.
+extraEnv: []
+extraEnvFrom: []
+# Projected files under /run/memoramum; give each file a distinct relative path.
+extraSecretFiles: []
+telemetry:
+  endpoint: ""
+  protocol: http/protobuf
+
+api:
+  replicas: 2
+  oidcSecret:
+    name: ""
+    key: config.json
+  tokensSecret:
+    name: ""
+    key: api-tokens
+  extraEnv: []
+  extraEnvFrom: []
+  extraSecretFiles: []
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+mcp:
+  replicas: 2
+  oidcSecret:
+    name: ""
+    key: config.json
+  tokensSecret:
+    name: ""
+    key: mcp-tokens
+  # Comma-separated Host forms presented by internal clients and the ingress.
+  allowedHosts: ""
+  extraEnv: []
+  extraEnvFrom: []
+  extraSecretFiles: []
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+worker:
+  replicas: 1
+  extractIntervalSeconds: 60
+  consolidateIntervalSeconds: 86400
+  terminationGracePeriodSeconds: 60
+  extraEnv: []
+  extraEnvFrom: []
+  extraSecretFiles: []
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 512Mi}
+migration:
+  activeDeadlineSeconds: 600
+  backoffLimit: 2
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 256Mi}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  apiHost: ""
+  mcpHost: ""
+  tlsSecret: ""
+
+networkPolicy:
+  enabled: false
+  # NetworkPolicyPeer list for clients allowed to reach REST and MCP.
+  ingressFrom: []
+  # Standard Kubernetes NetworkPolicyEgressRule list. Supply database, DNS,
+  # collector, identity provider and model provider access as appropriate.
+  egress: []

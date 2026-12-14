@@ -1,4 +1,4 @@
-.PHONY: venv setup db up down smoke check migrate test api mcp consolidate extract
+.PHONY: venv setup db up down smoke check monitoring scan drill benchmark helm-check migrate test api mcp consolidate extract
 
 venv:
 	python3 -m venv .venv && .venv/bin/pip install -e '.[dev,otel]'
@@ -12,6 +12,23 @@ db: setup
 up: setup
 	docker compose build migrate
 	docker compose up -d --no-build --wait
+
+monitoring:
+	OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 COMPOSE_PROFILES=telemetry $(MAKE) up
+	$(MAKE) smoke
+	python3 deploy/monitoring/check.py
+
+scan:
+	deploy/scan-image.sh
+
+drill:
+	.venv/bin/python deploy/ha/failover.py --include-recovery
+
+benchmark:
+	deploy/local-env.sh test .venv/bin/python deploy/benchmark/run.py
+
+helm-check:
+	PATH="$$PWD/.venv/bin:$$PATH" deploy/helm/tests/render.sh
 
 down:
 	docker compose --profile telemetry down

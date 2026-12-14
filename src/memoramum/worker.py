@@ -9,15 +9,18 @@ from threading import Event
 
 import psycopg
 
+from . import retention
 from .config import settings_from_env
 from .consolidator import Consolidator
 from .db import make_pool
 from .extraction import ExtractionWorker
 from .service import MemoryService
-from .telemetry import configure_logging, worker_failure, worker_run
+from .telemetry import configure_logging, worker_failure, worker_run, worker_telemetry
 
 
-def run_job(url: str, name: str, run: Callable, *, interval: int = 0) -> bool:
+def run_job(
+    url: str, name: str, run: Callable, *, interval: int = 0, telemetry=None
+) -> bool:
     """A session lock covers the job's independent transactions.
 
     Use a dedicated connection so a session lock can never leak back into
@@ -39,7 +42,7 @@ def run_job(url: str, name: str, run: Callable, *, interval: int = 0) -> bool:
             ).fetchone()
         ):
             return False
-        with worker_run(name):
+        with worker_run(name, shared=telemetry):
             run()  # results may contain verbatim episode content; never print them
             guard.execute(
                 "INSERT INTO worker_schedule (name, last_success_at) VALUES (%s, now())"
@@ -77,15 +80,38 @@ def run_worker(*, once: str | None = None) -> None:
             "consolidator": _interval("MEMORAMUM_CONSOLIDATE_INTERVAL_SECONDS", 86400),
         }
         passes = {name: job(service).run for name, job in jobs.items()}
-        while not stop.is_set():
-            for name, run in passes.items():
-                if stop.is_set():
-                    break
-                try:
-                    run_job(settings.database_url, name, run, interval=intervals[name])
-                except Exception as error:  # noqa: BLE001 - isolate scheduled jobs
-                    worker_failure(name, error)
-            stop.wait(min(30, *intervals.values()))
+        policy = retention.settings_from_env()
+        if policy.pending_action_days or policy.raw_episode_days:
+            intervals["retention"] = _interval(
+                "MEMORAMUM_RETENTION_INTERVAL_SECONDS", 300
+            )
+            passes["retention"] = lambda: retention.run(service)
+        with worker_telemetry() as telemetry:
+            while not stop.is_set():
+                for name, run in passes.items():
+                    if stop.is_set():
+                        break
+                    try:
+                        run_job(
+                            settings.database_url,
+                            name,
+                            run,
+                            interval=intervals[name],
+                            telemetry=telemetry,
+                        )
+                    except Exception as error:  # noqa: BLE001 - isolate scheduled jobs
+                        worker_failure(name, error)
+                if telemetry.worker_poll is not None and not stop.is_set():
+                    try:
+                        with pool.connection() as conn:
+                            rows = conn.execute(
+                                "SELECT name, last_success_at FROM worker_schedule"
+                            )
+                            last = {row["name"]: row["last_success_at"] for row in rows}
+                        telemetry.record_schedule(last, intervals)
+                    except Exception as error:
+                        worker_failure("schedule", error)
+                stop.wait(min(30, *intervals.values()))
     finally:
         pool.close()
 

@@ -28,6 +28,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
 from . import erasure, scopes
+from .model_provider import (
+    EVIDENCE_PROMPT, MAX_SOURCES, OpenAIEndpoint, bounded_sources, validate_proposal,
+)
 from .principals import Flow, Principal
 
 
@@ -102,12 +105,40 @@ class MarkerExtractor:
         return out
 
 
+class OpenAIExtractor:
+    version = "openai-extraction-1"
+
+    def __init__(self, endpoint: OpenAIEndpoint):
+        self.endpoint = endpoint
+
+    def extract(self, episodes: list[dict]) -> list[ExtractionCandidate]:
+        sources = bounded_sources(episodes)
+        if not sources:
+            return []
+        proposals = self.endpoint.propose(
+            EVIDENCE_PROMPT + " Select durable facts or practices. Each item's content must "
+            "exactly equal its single evidence quote. Omit transient events.",
+            sources,
+        )
+        candidates = []
+        for proposal in proposals:
+            content, kind, indexes = validate_proposal(proposal, sources, minimum=1, verbatim=True)
+            candidates.append(ExtractionCandidate(
+                content=content, kind=kind,
+                justification=f"selected from episode evidence ({self.version}, {self.endpoint.model})",
+                source_episode_ids=tuple(str(episodes[i]["id"]) for i in indexes),
+            ))
+        return candidates
+
+
 def make_extractor(name: str) -> Extractor:
     if name == "none":
         return NoneExtractor()
     if name == "marker":
         return MarkerExtractor()
-    raise ValueError(f"unknown extractor {name!r} (expected 'none' or 'marker')")
+    if name == "openai":
+        return OpenAIExtractor(OpenAIEndpoint.from_env("EXTRACTION"))
+    raise ValueError(f"unknown extractor {name!r} (expected 'none', 'marker', or 'openai')")
 
 
 class ExtractionWorker:
@@ -159,12 +190,13 @@ class ExtractionWorker:
 
     def _process_scope(self, scope_id: str, conn) -> dict:
         cur = conn.cursor()
+        batch_limit = MAX_SOURCES if isinstance(self.extractor, OpenAIExtractor) else None
         episodes = cur.execute(
             "SELECT e.* FROM episodes e"
             " WHERE e.scope_id = %s AND e.content IS NOT NULL"
             " AND NOT EXISTS (SELECT 1 FROM extraction_receipts r WHERE r.episode_id=e.id)"
-            " ORDER BY e.occurred_at",
-            (scope_id,),
+            " ORDER BY e.occurred_at, e.id LIMIT %s",
+            (scope_id, batch_limit),
         ).fetchall()
         scope = cur.execute("SELECT * FROM scopes WHERE id=%s", (scope_id,)).fetchone()
         agent = self._responsible_agent(cur, scope_id)

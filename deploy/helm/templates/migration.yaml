@@ -1,0 +1,68 @@
+{{- if and (eq .Values.database.migrationSecret.name .Values.database.runtimeSecret.name) (eq .Values.database.migrationSecret.key .Values.database.runtimeSecret.key) -}}
+{{- fail "database.migrationSecret and database.runtimeSecret must reference distinct credentials" -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-sql
+  labels:
+    {{- include "memoramum.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  migrate.py: |
+    {{- .Files.Get "files/migrate.py" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-migrate
+  labels:
+    {{- include "memoramum.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  activeDeadlineSeconds: {{ .Values.migration.activeDeadlineSeconds }}
+  backoffLimit: {{ .Values.migration.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- include "memoramum.labels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "memoramum.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migration
+          image: {{ include "memoramum.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "/etc/memoramum/migrate.py"]
+          securityContext:
+            {{- include "memoramum.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.migration.resources | nindent 12 }}
+          env:
+            {{- include "memoramum.baseEnv" . | nindent 12 }}
+            - name: MEMORAMUM_RUNTIME_ROLE
+              value: {{ required "database.runtimeRole is required" .Values.database.runtimeRole | quote }}
+          volumeMounts:
+            {{- include "memoramum.mounts" . | nindent 12 }}
+            - name: script
+              mountPath: /etc/memoramum
+              readOnly: true
+      volumes:
+        {{- include "memoramum.volumes" (dict "databaseSecret" .Values.database.migrationSecret "values" .Values) | nindent 8 }}
+        - name: script
+          configMap:
+            name: {{ .Release.Name }}-sql

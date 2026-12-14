@@ -1,0 +1,19 @@
+ingress:
+  enabled: true
+  className: nginx
+  apiHost: api.example.com
+  mcpHost: mcp.example.com
+  tlsSecret: public-tls
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.0.2.0/24}
+      ports:
+        - {protocol: TCP, port: 5432}
+api: {replicas: 3}
+worker: {replicas: 0}

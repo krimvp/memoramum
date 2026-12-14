@@ -37,6 +37,9 @@ from typing import Any, Protocol
 from . import erasure, events, lifecycle, policy
 from .config import Settings
 from .pii import Analyzer
+from .model_provider import (
+    EVIDENCE_PROMPT, MAX_SOURCES, OpenAIEndpoint, bounded_sources, validate_proposal,
+)
 from .principals import Flow, Principal
 
 CONSOLIDATOR = lifecycle.CONSOLIDATOR
@@ -108,12 +111,46 @@ class ThemeReflector:
         return out
 
 
+class OpenAIReflector:
+    version = "openai-reflection-1"
+
+    def __init__(self, endpoint: OpenAIEndpoint, min_cluster: int):
+        if not 2 <= min_cluster <= MAX_SOURCES:
+            raise ValueError(f"model reflection cluster size must be from 2 to {MAX_SOURCES}")
+        self.endpoint = endpoint
+        self.min_cluster = min_cluster
+
+    def reflect(self, memories: list[dict]) -> list[ReflectionCandidate]:
+        sources = bounded_sources(memories)
+        if len(sources) < self.min_cluster:
+            return []
+        proposals = self.endpoint.propose(
+            EVIDENCE_PROMPT + f" Distill recurring knowledge from at least {self.min_cluster} "
+            "distinct related sources per candidate. Include only conclusions supported "
+            "by the quotes and avoid inferring new personal details.",
+            sources,
+        )
+        candidates = []
+        for proposal in proposals:
+            content, kind, indexes = validate_proposal(proposal, sources, minimum=self.min_cluster)
+            candidates.append(ReflectionCandidate(
+                content=content, kind=kind,
+                source_memory_ids=tuple(str(memories[i]["id"]) for i in indexes),
+                categories=tuple(sorted({tag for i in indexes for tag in memories[i]["categories"]})),
+                subjects=tuple(sorted({tag for i in indexes for tag in memories[i]["subject_ids"]})),
+                justification=f"distilled from episodic evidence ({self.version}, {self.endpoint.model})",
+            ))
+        return candidates
+
+
 def make_reflector(name: str, min_cluster: int) -> Reflector:
     if name == "none":
         return NoneReflector()
     if name == "theme":
         return ThemeReflector(min_cluster)
-    raise ValueError(f"unknown reflector {name!r} (expected 'none' or 'theme')")
+    if name == "openai":
+        return OpenAIReflector(OpenAIEndpoint.from_env("REFLECTION"), min_cluster)
+    raise ValueError(f"unknown reflector {name!r} (expected 'none', 'theme', or 'openai')")
 
 
 # A join fragment: memories under an unresolved quarantine are frozen out
@@ -271,12 +308,14 @@ class Consolidator:
                 (self.settings.reflection_min_cluster,),
             ).fetchall()
             clusters = []
+            batch_limit = MAX_SOURCES if isinstance(self.reflector, OpenAIReflector) else None
+            ordering = "m.recorded_at DESC, m.id" if batch_limit else "m.recorded_at"
             for sr in scope_rows:
                 rows = cur.execute(
                     "SELECT m.* FROM memories m WHERE m.scope_id=%s AND m.kind='episodic'"
                     f" AND m.status IN ('staged','active') AND {_NOT_QUARANTINED}"
-                    " ORDER BY m.recorded_at",
-                    (sr["scope_id"],),
+                    f" ORDER BY {ordering} LIMIT %s",
+                    (sr["scope_id"], batch_limit),
                 ).fetchall()
                 clusters.append((sr, self.reflector.reflect(rows)))
         for sr, candidates in clusters:
